@@ -10,7 +10,7 @@
 
 - 中文界面显示：**应用一键开关**
 - 英文界面显示：**OneClick App Switch**
-- 当前版本：**v1.0.1**
+- 当前版本：**v1.1.3**
 - 运行平台：Windows 10 / 11（64 位）
 - 开源许可证：**GPL-3.0**
 
@@ -67,7 +67,7 @@
 配置与运行数据保存在：
 
 ```text
-%APPDATA%\OneClickApps\
+%APPDATA%\OneClick App Switch\
 ```
 
 常见文件包括：
@@ -128,7 +128,8 @@ OneClick App Switch/
 ├─ build.rs                # 嵌入图标、清单与版本信息
 ├─ build.ps1               # 一键构建脚本
 ├─ app.manifest            # 应用清单（DPI 等）
-├─ 更新日志.txt            # 版本修改记录
+├─ 更新日志.txt            # 中文版本修改记录
+├─ 更新日志_EN.txt         # 英文版本修改记录
 ├─ LICENSE                 # GPL-3.0 开源许可证
 ├─ README.md
 └─ OneClick App Switch.exe # 构建产物
@@ -136,7 +137,7 @@ OneClick App Switch/
 
 ### 版本记录
 
-每个版本的修改内容见 [更新日志.txt](更新日志.txt)。
+每个版本的修改内容见 [更新日志.txt](更新日志.txt)（英文版：[更新日志_EN.txt](更新日志_EN.txt)）。
 
 ### 许可证
 
@@ -152,7 +153,7 @@ A Windows desktop utility that keeps your frequently used apps, games, and works
 
 - Chinese UI name: **应用一键开关**
 - English UI name: **OneClick App Switch**
-- Current version: **v1.0.1**
+- Current version: **v1.1.3**
 - Platform: Windows 10 / 11 (64-bit)
 - License: **GPL-3.0**
 
@@ -209,7 +210,7 @@ Examples:
 Configuration and runtime data are stored in:
 
 ```text
-%APPDATA%\OneClickApps\
+%APPDATA%\OneClick App Switch\
 ```
 
 Common files include:
@@ -270,7 +271,8 @@ OneClick App Switch/
 ├─ build.rs                # Embeds icon, manifest, and version info
 ├─ build.ps1               # One-step build script
 ├─ app.manifest            # Application manifest (DPI, etc.)
-├─ 更新日志.txt            # Changelog
+├─ 更新日志.txt            # Chinese changelog
+├─ 更新日志_EN.txt         # English changelog
 ├─ LICENSE                 # GPL-3.0 license
 ├─ README.md
 └─ OneClick App Switch.exe # Build output
@@ -278,7 +280,7 @@ OneClick App Switch/
 
 ### Changelog
 
-See [更新日志.txt](更新日志.txt) for changes in each version.
+See [更新日志_EN.txt](更新日志_EN.txt) for changes in each version (Chinese: [更新日志.txt](更新日志.txt)).
 
 ### License
 

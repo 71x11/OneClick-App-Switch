@@ -13,6 +13,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 const CLASS_SETTINGS: &str = "OneClickAppsRustSettings";
 const TIMER_STATUS: usize = 2;
+const JOB_UPDATE: u32 = 0x9101;
 const ROW_SCROLL_ID: &str = "settings_scroll";
 
 #[repr(C)]
@@ -44,13 +45,16 @@ struct Status {
     timer_on: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PendingAction {
     OpenTasks,
     EditTasks,
     OpenLog,
     Diagnostics,
     OpenDebug,
+    ClearLog,
+    OpenConfigDir,
+    OpenUpdatePage(String),
 }
 
 struct SettingsState {
@@ -70,6 +74,11 @@ struct SettingsState {
     panel_anim_at: Option<u64>,
     scroll_ready: bool,
     pending_action: Option<PendingAction>,
+    update_checking: bool,
+    update_status: String,
+    /// 0 普通，1 发现新版本，2 检查失败
+    update_status_kind: u8,
+    update_url: String,
 }
 
 thread_local! {
@@ -115,6 +124,10 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         panel_anim_at: None,
         scroll_ready: false,
         pending_action: None,
+        update_checking: false,
+        update_status: tf("当前版本 v{0}", &[crate::update::current_version().to_string()]),
+        update_status_kind: 0,
+        update_url: crate::update::releases_page().to_string(),
     };
     STATE.with(|s| *s.borrow_mut() = Some(st));
     unsafe {
@@ -237,9 +250,9 @@ impl SettingsState {
         let h_tasks = 14.0 + tk_h + 12.0 + 38.0 + 16.0;
 
         // 运行日志与诊断卡片
-        let dgdesc = t("记录启动、关闭、自动拉起与定时任务执行情况；遇到异常时可生成包含设置、运行状态与最近日志的诊断报告");
+        let dgdesc = t("记录启动、关闭、自动拉起与定时任务执行情况；单份日志超过 1MB 自动轮转并保留最近 3 份历史日志；可生成诊断报告或清空日志");
         let dg_h = self.ui.line_h(15.0, 700) + 6.0 + self.desc_h(&dgdesc, 12.0, 400, iw);
-        let h_diag = 14.0 + dg_h + 12.0 + 38.0 + 16.0;
+        let h_diag = 14.0 + dg_h + 12.0 + 38.0 + 10.0 + 38.0 + 16.0;
 
         // 调试模式卡片
         let dbdesc = t("开启后可在调试面板中一键模拟通知、启动失败、自动拉起、游戏模式与定时 / 进程触发任务等条件，并运行自检检查各功能联动是否正常；安全模拟不会实际启停应用");
@@ -252,7 +265,14 @@ impl SettingsState {
         let bh_h = self.ui.line_h(15.0, 700) + 6.0 + self.desc_h(&bdesc, 12.0, 400, iw);
         let h_backup = 14.0 + bh_h + 12.0 + 38.0 + 16.0;
 
-        let total = h_theme + 12.0 + h_skin + 12.0 + h_a11y + 12.0 + h_lang + 12.0 + h_general + 12.0 + h_tasks + 12.0 + h_diag + 12.0 + h_debug + 12.0 + h_backup + 12.0 + 8.0;
+        // 检查更新卡片
+        let udesc = t("从 GitHub Releases 检查最新版本；发现新版本时可打开发布页面下载新版程序");
+        let uh_h = self.ui.line_h(15.0, 700) + 6.0 + self.desc_h(&udesc, 12.0, 400, iw);
+        let status_for_measure = self.update_status.clone();
+        let ust_h = self.desc_h(&status_for_measure, 12.0, 600, iw).max(self.ui.line_h(12.0, 600));
+        let h_update = 14.0 + uh_h + 10.0 + ust_h + 10.0 + 38.0 + 16.0;
+
+        let total = h_theme + 12.0 + h_skin + 12.0 + h_a11y + 12.0 + h_lang + 12.0 + h_general + 12.0 + h_tasks + 12.0 + h_diag + 12.0 + h_debug + 12.0 + h_backup + 12.0 + h_update + 12.0 + 8.0;
         Metrics { area, card_x, card_w, total }
     }
 
@@ -528,6 +548,27 @@ impl SettingsState {
 
     fn click_diagnostics(&mut self) {
         self.pending_action = Some(PendingAction::Diagnostics);
+    }
+
+    fn click_clear_log(&mut self) {
+        self.pending_action = Some(PendingAction::ClearLog);
+    }
+
+    fn click_open_config_dir(&mut self) {
+        self.pending_action = Some(PendingAction::OpenConfigDir);
+    }
+
+    fn click_check_update(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = t("正在检查 GitHub 更新…");
+        self.update_status_kind = 0;
+        self.update_url = crate::update::releases_page().to_string();
+        self.show_footer(&self.update_status.clone(), false);
+        shell::spawn_job(self.hwnd, JOB_UPDATE, || Box::new(crate::update::check_latest()));
+        shell::invalidate(self.hwnd);
     }
 
     fn click_debug_mode(&mut self, want: bool) {
@@ -1160,10 +1201,10 @@ impl SettingsState {
         cy += dy;
         {
             let title_dg = t("运行日志与诊断");
-            let dgdesc = t("记录启动、关闭、自动拉起与定时任务执行情况；遇到异常时可生成包含设置、运行状态与最近日志的诊断报告");
+            let dgdesc = t("记录启动、关闭、自动拉起与定时任务执行情况；单份日志超过 1MB 自动轮转并保留最近 3 份历史日志；可生成诊断报告或清空日志");
             let desc_h = self.desc_h(&dgdesc, 12.0, 400, iw);
             let dg_h = lh15 + 6.0 + desc_h;
-            let card_h = 14.0 + dg_h + 12.0 + 38.0 + 16.0;
+            let card_h = 14.0 + dg_h + 12.0 + 38.0 + 10.0 + 38.0 + 16.0;
             if cy < area.bottom() + 20.0 && cy + card_h > area.y - 20.0 {
                 self.ui.card(&theme, Rect::new(card_x, cy, cw, card_h), 20.0);
                 self.ui.gfx.draw_text_in(Rect::new(ix, cy + 14.0, iw, 22.0), &title_dg, 15.0, 700, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, false);
@@ -1177,6 +1218,15 @@ impl SettingsState {
                 }
                 if self.ui.button_ex(&theme, ui::wid("btn_diagnostics"), r_diag, &t("生成诊断报告"), 13.0, BtnKind::Primary, BtnIcon::None, true, Some(&t("生成 diagnostics.txt 并自动打开，便于排查问题"))) {
                     self.click_diagnostics();
+                }
+                let by2 = by + 48.0;
+                let r_clear = Rect::new(ix, by2, bw, 38.0);
+                let r_dir = Rect::new(ix + bw + 10.0, by2, bw, 38.0);
+                if self.ui.button_ex(&theme, ui::wid("btn_clear_log"), r_clear, &t("清空运行日志"), 13.0, BtnKind::Secondary, BtnIcon::None, true, Some(&t("删除当前日志与历史轮转日志，下次记录会重新生成 run.log"))) {
+                    self.click_clear_log();
+                }
+                if self.ui.button_ex(&theme, ui::wid("btn_open_config_dir"), r_dir, &t("打开配置目录"), 13.0, BtnKind::Secondary, BtnIcon::None, true, Some(&t("在文件管理器中打开配置、备份与运行日志所在的文件夹"))) {
+                    self.click_open_config_dir();
                 }
             }
             cy += card_h + 12.0 - dy;
@@ -1258,6 +1308,48 @@ impl SettingsState {
                 }
                 if self.ui.button_ex(&theme, ui::wid("btn_import_config"), r_imp, &t("导入配置"), 13.0, BtnKind::Secondary, BtnIcon::None, true, Some(&t("从 XML 文件导入配置并重启程序"))) {
                     self.click_import_config();
+                }
+            }
+            cy += card_h + 12.0 - dy;
+        }
+
+        // ===== 检查更新卡片 =====
+        let dy = entrance;
+        cy += dy;
+        {
+            let title_up = t("检查更新");
+            let udesc = t("从 GitHub Releases 检查最新版本；发现新版本时可打开发布页面下载新版程序");
+            let desc_h = self.desc_h(&udesc, 12.0, 400, iw);
+            let uh_h = lh15 + 6.0 + desc_h;
+            let status_text = self.update_status.clone();
+            let status_kind = self.update_status_kind;
+            let ust_h = self.desc_h(&status_text, 12.0, 600, iw).max(self.ui.line_h(12.0, 600));
+            let card_h = 14.0 + uh_h + 10.0 + ust_h + 10.0 + 38.0 + 16.0;
+            if cy < area.bottom() + 20.0 && cy + card_h > area.y - 20.0 {
+                self.ui.card(&theme, Rect::new(card_x, cy, cw, card_h), 20.0);
+                self.ui.gfx.draw_text_in(Rect::new(ix, cy + 14.0, iw, 22.0), &title_up, 15.0, 700, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, false);
+                self.ui.gfx.draw_text_in(Rect::new(ix, cy + 14.0 + lh15 + 6.0, iw, desc_h + 1.0), &udesc, 12.0, 400, theme::rgb(100, 116, 139), HAlign::Left, VAlign::Top, true, false);
+                let sy = cy + 14.0 + uh_h + 10.0;
+                let scolor = match status_kind {
+                    1 => theme.accent,
+                    2 => theme::DANGER,
+                    _ => theme::TEXT_SLATE,
+                };
+                self.ui.gfx.draw_text_in(Rect::new(ix, sy, iw, ust_h + 1.0), &status_text, 12.0, 600, scolor, HAlign::Left, VAlign::Top, true, false);
+                let by = sy + ust_h + 10.0;
+                let bw = (iw - 10.0) / 2.0;
+                let r_check = Rect::new(ix, by, bw, 38.0);
+                let r_open = Rect::new(ix + bw + 10.0, by, bw, 38.0);
+                let checking = self.update_checking;
+                let check_lbl = if checking { t("正在检查…") } else { t("检查更新") };
+                if self.ui.button_ex(&theme, ui::wid("btn_check_update"), r_check, &check_lbl, 13.0, BtnKind::Primary, BtnIcon::None, !checking, Some(&t("连接 GitHub 查询最新 Releases 版本"))) {
+                    self.click_check_update();
+                }
+                let can_open = !self.update_url.is_empty();
+                let open_tip = t("在浏览器中打开 GitHub Releases 页面（有新版本时直接打开对应发布页）");
+                if self.ui.button_ex(&theme, ui::wid("btn_open_releases"), r_open, &t("打开下载页面"), 13.0, BtnKind::Secondary, BtnIcon::None, can_open, Some(&open_tip)) {
+                    let url = if self.update_url.is_empty() { crate::update::releases_page().to_string() } else { self.update_url.clone() };
+                    self.pending_action = Some(PendingAction::OpenUpdatePage(url));
                 }
             }
             cy += card_h + 12.0 - dy;
@@ -1349,6 +1441,29 @@ fn run_pending_action(hwnd: HWND, act: PendingAction) {
         PendingAction::OpenDebug => match crate::debugwin::open(hwnd) {
             Ok(_) => (t("已打开调试面板").to_string(), false),
             Err(e) => (tf("打开调试面板失败：{0}", &[e]), true),
+        },
+        PendingAction::ClearLog => match crate::diag::clear_logs() {
+            Ok(n) => {
+                crate::diag::log(&format!("用户清空了运行日志（删除 {} 个日志文件）", n));
+                if n == 0 {
+                    (t("当前没有运行日志可清空").to_string(), false)
+                } else {
+                    (tf("已清空运行日志（删除 {0} 个日志文件），后续记录会重新生成 run.log", &[n.to_string()]), false)
+                }
+            }
+            Err(e) => (tf("清空运行日志失败：{0}", &[e]), true),
+        },
+        PendingAction::OpenConfigDir => {
+            let dir = crate::config::config_directory();
+            let path = dir.to_string_lossy().to_string();
+            match crate::diag::open_with_default(&path) {
+                Ok(_) => (tf("已打开配置目录：{0}", &[path]), false),
+                Err(_) => (tf("打开配置目录失败：{0}", &[path]), true),
+            }
+        }
+        PendingAction::OpenUpdatePage(url) => match crate::diag::open_with_default(&url) {
+            Ok(_) => (t("已在浏览器中打开 GitHub Releases 下载页面").to_string(), false),
+            Err(_) => (t("打开浏览器失败，请手动访问 GitHub Releases 页面").to_string(), true),
         },
     };
     STATE.with(|s| {
@@ -1484,6 +1599,39 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 st.apply_theme_locally();
                 shell::invalidate(hwnd);
             });
+            LRESULT(0)
+        }
+        x if x == w32::WM_APP_JOB_DONE => {
+            let job = wp.0 as u32;
+            if job == JOB_UPDATE {
+                with_state(|st| {
+                    if let Some(res) = shell::take_job::<Result<crate::update::UpdateInfo, String>>(st.hwnd, JOB_UPDATE) {
+                        st.update_checking = false;
+                        st.update_url = crate::update::releases_page().to_string();
+                        match *res {
+                            Ok(info) => {
+                                let cur = crate::update::current_version().to_string();
+                                if crate::update::is_newer(&info.version, &cur) {
+                                    st.update_status = tf("发现新版本 v{0}（当前 v{1}）", &[info.version.clone(), cur]);
+                                    st.update_status_kind = 1;
+                                } else if crate::update::is_newer(&cur, &info.version) {
+                                    st.update_status = tf("GitHub 最新为 v{0}，当前本地 v{1}（本地版本更新，尚未发布）", &[info.version.clone(), cur]);
+                                    st.update_status_kind = 0;
+                                } else {
+                                    st.update_status = tf("已是最新版本（当前 v{0}）", &[cur]);
+                                    st.update_status_kind = 0;
+                                }
+                                st.update_url = info.url;
+                            }
+                            Err(e) => {
+                                st.update_status = format!("{}{}", t("检查失败："), e);
+                                st.update_status_kind = 2;
+                            }
+                        }
+                        shell::invalidate(hwnd);
+                    }
+                });
+            }
             LRESULT(0)
         }
         w32::WM_CLOSE => {

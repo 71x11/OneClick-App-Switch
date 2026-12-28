@@ -578,7 +578,7 @@ fn signal_ui_show() {
 
 fn launch_medium_ui(auto_start: bool) -> Result<String, String> {
     let exe_path = core::current_exe_path();
-    let shortcut = format!("{}\\OneClickApps_ui_{}.lnk", std::env::temp_dir().to_string_lossy(), crate::util::guid_new());
+    let shortcut = format!("{}\\OneClickAppSwitch_ui_{}.lnk", std::env::temp_dir().to_string_lossy(), crate::util::guid_new());
     let args = if auto_start { "--ui --autostart" } else { "--ui" };
     core::create_shortcut(&shortcut, &exe_path, args, &crate::util::parent_dir(&exe_path)).map_err(|_| t("无法创建界面启动快捷方式"))?;
 

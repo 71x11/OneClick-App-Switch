@@ -30,6 +30,14 @@ const TIMER_TRIM: usize = 4;
 const TIMER_AUTO: usize = 6;
 const HOTKEY_OPEN_ALL: i32 = 101;
 const HOTKEY_CLOSE_ALL: i32 = 102;
+const EDIT_SEARCH_ID: u64 = 2001;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunFilter {
+    All,
+    Running,
+    Stopped,
+}
 
 const JOB_REFRESH: u32 = 1;
 const JOB_START: u32 = 2;
@@ -160,6 +168,8 @@ pub struct MainState {
     manual_closed: Vec<String>,
     restarting_ids: Vec<String>,
     auto_restart_pending: bool,
+    restart_attempts: HashMap<String, Vec<std::time::Instant>>,
+    restart_paused: Vec<String>,
     task_engine: tasks::Engine,
     task_queue: Vec<tasks::TaskFire>,
     task_timer_on: bool,
@@ -170,6 +180,11 @@ pub struct MainState {
     // 图标缓存
     icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
     logo_bmp: Option<ID2D1Bitmap>,
+    // 搜索 / 筛选
+    search_edit: HWND,
+    search_query: String,
+    search_rect: Rect,
+    run_filter: RunFilter,
 }
 
 thread_local! {
@@ -179,6 +194,14 @@ thread_local! {
 fn ease_out_cubic(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
     1.0 - (1.0 - p).powi(3)
+}
+
+fn restart_key(e: &AppEntry) -> String {
+    if !e.id.is_empty() {
+        e.id.clone()
+    } else {
+        format!("path:{}", e.executable_path.trim_end_matches('\\').to_lowercase())
+    }
 }
 
 fn first_error(errors: &[String]) -> String {
@@ -216,6 +239,9 @@ impl MainState {
             .ok()
             .and_then(|p| core::load_executable_hicon_sized(&p.to_string_lossy(), 256))
             .and_then(|h| ui.gfx.bitmap_from_hicon(h));
+        let edit_scale = shell::dpi_scale(hwnd);
+        let search_edit = ui::create_edit(hwnd, EDIT_SEARCH_ID, edit_scale, 12.5, 400);
+        ui::register_edit(search_edit, hwnd, EDIT_SEARCH_ID);
         let entrance_anchor = shell::cursor_entrance_anchor(hwnd, ui.width, ui.height);
         let mut st = MainState {
             hwnd,
@@ -272,6 +298,8 @@ impl MainState {
             manual_closed: Vec::new(),
             restarting_ids: Vec::new(),
             auto_restart_pending: false,
+            restart_attempts: HashMap::new(),
+            restart_paused: Vec::new(),
             task_engine: tasks::Engine::new(),
             task_queue: Vec::new(),
             task_timer_on: false,
@@ -280,6 +308,10 @@ impl MainState {
             dialog_open: false,
             icon_cache: HashMap::new(),
             logo_bmp,
+            search_edit,
+            search_query: String::new(),
+            search_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            run_filter: RunFilter::All,
         };
         if st.settings.workspace_mode && st.workspaces.is_empty() {
             st.create_default_workspace();
@@ -783,9 +815,13 @@ impl MainState {
             }
         }
         // 进程掉线自动拉起：仅在观察到“运行中 -> 退出”时触发一次；手动关闭的不拉起
+        // 防崩溃循环：60 秒内最多自动拉起 3 次，超过后暂停该应用的自动拉起并提示，用户手动启动后恢复
+        const AUTO_RESTART_WINDOW_SECS: u64 = 60;
+        const AUTO_RESTART_MAX_ATTEMPTS: usize = 3;
         let n = self.items.len().min(self.refresh_items_len);
         let mut to_restart: Vec<Item> = Vec::new();
         let mut restart_names: Vec<String> = Vec::new();
+        let mut paused_names: Vec<String> = Vec::new();
         if self.prev_running.len() != n {
             self.prev_running = (0..n).map(|i| self.items[i].is_running).collect();
         } else {
@@ -793,25 +829,52 @@ impl MainState {
                 let now_run = self.items[i].is_running;
                 let was_run = self.prev_running[i];
                 let id = self.items[i].entry.id.clone();
+                let key = restart_key(&self.items[i].entry);
+                let name = self.items[i].entry.name.clone();
+                let auto_restart = self.items[i].entry.auto_restart;
                 if now_run {
                     self.manual_closed.retain(|x| x != &id);
                     self.restarting_ids.retain(|x| x != &id);
                 } else if was_run
-                    && self.items[i].entry.auto_restart
+                    && auto_restart
                     && !self.manual_closed.iter().any(|x| x == &id)
                     && !self.restarting_ids.iter().any(|x| x == &id)
                     && !self.game_session_active
                     && !self.game_automation
                     && !self.busy
                 {
-                    if !id.is_empty() {
-                        self.restarting_ids.push(id);
+                    let now = std::time::Instant::now();
+                    let blocked = {
+                        let attempts = self.restart_attempts.entry(key.clone()).or_default();
+                        attempts.retain(|t| now.duration_since(*t) < std::time::Duration::from_secs(AUTO_RESTART_WINDOW_SECS));
+                        if attempts.len() >= AUTO_RESTART_MAX_ATTEMPTS {
+                            true
+                        } else {
+                            attempts.push(now);
+                            false
+                        }
+                    };
+                    if blocked {
+                        if !self.restart_paused.iter().any(|x| x == &key) {
+                            self.restart_paused.push(key.clone());
+                        }
+                        paused_names.push(name);
+                    } else {
+                        if !id.is_empty() {
+                            self.restarting_ids.push(id);
+                        }
+                        restart_names.push(name);
+                        to_restart.push(self.items[i].clone());
                     }
-                    restart_names.push(self.items[i].entry.name.clone());
-                    to_restart.push(self.items[i].clone());
                 }
                 self.prev_running[i] = now_run;
             }
+        }
+        if !paused_names.is_empty() {
+            let joined = paused_names.join(if crate::l10n::is_english() { ", " } else { "、" });
+            diag::log(&format!("自动拉起已暂停：{} 在 {} 秒内已自动拉起 {} 次仍反复退出，可能反复崩溃", joined, AUTO_RESTART_WINDOW_SECS, AUTO_RESTART_MAX_ATTEMPTS));
+            let msg = tf("“{0}”在 60 秒内已自动拉起 3 次仍反复退出，已暂停自动拉起；请检查该应用是否反复崩溃，手动启动后会恢复自动拉起。", &[joined]);
+            self.show_toast(&msg, true);
         }
         if !to_restart.is_empty() {
             diag::log(&format!("检测到进程退出，自动拉起：{}", restart_names.join("、")));
@@ -1188,6 +1251,14 @@ impl MainState {
             return;
         }
         let auto_source = std::mem::take(&mut self.auto_restart_pending);
+        if !auto_source {
+            // 用户手动启动（单个启动 / 全部打开 / 分组打开等）时重置该应用的自动拉起保护计数
+            for it in &items {
+                let key = restart_key(&it.entry);
+                self.restart_attempts.remove(&key);
+                self.restart_paused.retain(|x| x != &key);
+            }
+        }
         let ctx = StartCtx {
             single,
             name: if auto_source {
@@ -1372,7 +1443,7 @@ impl MainState {
         let registered = core::is_auto_start_registered();
         let enabled = core::is_auto_start_enabled();
         if self.settings.auto_start {
-            if !enabled {
+            if !enabled || core::has_legacy_auto_start_value() {
                 if core::try_set_auto_start(true).is_err() {
                     self.settings.auto_start = false;
                 }
@@ -1516,6 +1587,12 @@ impl MainState {
     fn frame(&mut self) -> Vec<Cmd> {
         let mut cmds: Vec<Cmd> = Vec::new();
         let now = ui::now_ms();
+        let live_search = ui::get_edit_text(self.search_edit);
+        if live_search != self.search_query {
+            self.search_query = live_search;
+            self.drag_item = None;
+            self.drag_active = false;
+        }
         self.ui.begin_frame(None);
         self.ui.blocked = self.dialog_open;
         self.drag_ws_target = None;
@@ -1890,7 +1967,101 @@ impl MainState {
         }
         y += 30.0 + 11.0 - dy2;
 
+        // ===== 搜索与筛选栏 =====
+        if !self.items.is_empty() {
+            let bar_r = Rect::new(section.x, y, section.w, 36.0);
+            let filter_defs: [(RunFilter, String); 3] = [
+                (RunFilter::All, t("全部")),
+                (RunFilter::Running, t("运行中")),
+                (RunFilter::Stopped, t("未运行")),
+            ];
+            let fw: Vec<f32> = filter_defs.iter().map(|(_, s)| self.ui.text_w(s, 12.0, 600) + 26.0).collect();
+            let total_fw: f32 = fw.iter().sum::<f32>() + 6.0 * (filter_defs.len() as f32 - 1.0);
+            let filter_x = bar_r.right() - total_fw;
+            let avail = (filter_x - 10.0 - bar_r.x).max(120.0);
+            let search_w = avail.min(320.0);
+            let sbox = Rect::new(bar_r.x, bar_r.y, search_w, 36.0);
+            self.search_rect = sbox;
+            // 与游戏窗口一致：不透明底色由 D2D 自绘，原生 EDIT 缩成 1×1 仅负责接收键盘与输入法
+            self.ui.gfx.fill_round_rect(sbox, 11.0, theme::rgb(248, 250, 252));
+            let focused = ui::edit_has_focus(self.search_edit);
+            let border_col = if focused { theme.accent } else { theme.card_border };
+            self.ui.gfx.stroke_round_rect(sbox, 11.0, border_col, if focused { 1.5 } else { 1.0 });
+            let tr = Rect::new(sbox.x + 12.0, sbox.y, sbox.w - 24.0, sbox.h);
+            if self.search_query.is_empty() {
+                let ph = t("搜索应用（名称或路径）...");
+                self.ui.gfx.draw_text_in(tr, &ph, 12.5, 400, theme::TEXT_TERTIARY, HAlign::Left, VAlign::Center, false, true);
+            } else {
+                self.ui.gfx.draw_text_in(tr, &self.search_query, 12.5, 400, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, true);
+            }
+            if focused {
+                self.ui.animating = true;
+                if (now / 530) % 2 == 0 {
+                    let idx = ui::edit_caret_index(self.search_edit);
+                    let prefix: String = String::from_utf16_lossy(&self.search_query.encode_utf16().take(idx).collect::<Vec<u16>>());
+                    let pw = self.ui.text_w(&prefix, 12.5, 400);
+                    let cx = (sbox.x + 12.0 + pw).min(sbox.right() - 12.0);
+                    let lh = self.ui.line_h(12.5, 400);
+                    let cy = sbox.cy() - lh / 2.0;
+                    self.ui.gfx.fill_rect(Rect::new(cx, cy, 1.4, lh), theme::TEXT_PRIMARY);
+                }
+            }
+            ui::position_edit(self.search_edit, Rect::new(sbox.x + 10.0, sbox.y + 8.0, 1.0, 1.0), self.ui.scale);
+            if self.ui.hover(sbox) {
+                let sid = ui::wid("main_search_tip");
+                let tip = t("输入关键字搜索应用名称或路径，按 Esc 清空；按 Ctrl+F 可快速聚焦搜索框");
+                self.ui.tip(sid, true, &tip);
+            }
+            let mut fx = filter_x;
+            let filter_tip = t("按运行状态筛选列表");
+            for (idx, (rf, label)) in filter_defs.iter().enumerate() {
+                let r = Rect::new(fx, bar_r.y, fw[idx], 36.0);
+                let sid = ui::wid(&format!("main_filter_{}", idx));
+                let selected = self.run_filter == *rf;
+                let tip_opt = if selected { None } else { Some(filter_tip.as_str()) };
+                if self.ui.tab_button(&theme, sid, r, label, selected, true, tip_opt) {
+                    if self.run_filter != *rf {
+                        self.run_filter = *rf;
+                        self.drag_item = None;
+                        self.drag_active = false;
+                        self.ui.scroll_to_top(ui::wid("list_scroll"));
+                    }
+                }
+                fx += fw[idx] + 6.0;
+            }
+            y += 36.0 + 10.0;
+        } else {
+            self.search_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
+
         // ===== 内容区 =====
+        let query_lower = self.search_query.trim().to_lowercase();
+        let filtering = !query_lower.is_empty() || self.run_filter != RunFilter::All;
+        let visible_idxs: Vec<usize> = if self.items.is_empty() {
+            Vec::new()
+        } else {
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| {
+                    let status_ok = match self.run_filter {
+                        RunFilter::All => true,
+                        RunFilter::Running => it.is_running,
+                        RunFilter::Stopped => !it.is_running,
+                    };
+                    if !status_ok {
+                        return false;
+                    }
+                    if query_lower.is_empty() {
+                        true
+                    } else {
+                        it.entry.name.to_lowercase().contains(&query_lower)
+                            || it.entry.executable_path.to_lowercase().contains(&query_lower)
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
         let footer_h = 18.0;
         let footer_y = bottom_limit - footer_h;
         let content = Rect::new(root_x, y, root_w, (footer_y - 11.0 - y).max(20.0));
@@ -1921,9 +2092,40 @@ impl MainState {
             if btn {
                 cmds.push(Cmd::AddApps);
             }
+        } else if visible_idxs.is_empty() {
+            let panel = Rect::new(content.x, content.y, content.w - 4.0, content.h);
+            self.ui.card(&theme, panel, 22.0);
+            let et = t("没有找到匹配的应用");
+            let es = t("试试更换关键词，或把状态筛选切换为“全部”");
+            let tw = self.ui.text_w(&et, 17.0, 600);
+            let _ = tw;
+            let th = self.ui.line_h(17.0, 600);
+            let sub_max = (panel.w - 80.0).max(60.0);
+            let (sw, sh) = self.ui.wrapped_size(&es, 12.5, 400, sub_max);
+            let total_h = 58.0 + 14.0 + th + 7.0 + sh + 20.0 + 40.0;
+            let cx = panel.cx();
+            let top = panel.cy() - total_h / 2.0;
+            self.ui.gfx.fill_circle(cx, top + 29.0, 29.0, theme.accent_soft);
+            self.ui.gfx.draw_glyph(Rect::new(cx - 29.0, top, 58.0, 58.0), '\u{E721}', 21.0, theme.accent);
+            let mut ty = top + 58.0 + 14.0;
+            self.ui.gfx.draw_text_in(Rect::new(cx - 200.0, ty, 400.0, th + 2.0), &et, 17.0, 600, theme::TEXT_PRIMARY, HAlign::Center, VAlign::Center, false, false);
+            ty += th + 7.0;
+            let sw2 = sw.min(panel.w - 60.0).max(60.0);
+            self.ui.gfx.draw_text_in(Rect::new(cx - sw2 / 2.0, ty, sw2, sh + 2.0), &es, 12.5, 400, theme::TEXT_SLATE, HAlign::Center, VAlign::Top, true, false);
+            ty += sh + 20.0;
+            let clear_lbl = t("清空搜索和筛选");
+            let bw = self.ui.text_w(&clear_lbl, 13.0, 600) + 36.0;
+            let btn = self.ui.button(&theme, ui::wid("btn_clear_filter"), Rect::new(cx - bw / 2.0, ty, bw, 40.0), &clear_lbl, BtnKind::PrimarySmall, BtnIcon::None, true, None);
+            if btn {
+                self.search_query.clear();
+                ui::set_edit_text(self.search_edit, "");
+                self.run_filter = RunFilter::All;
+                self.ui.scroll_to_top(ui::wid("list_scroll"));
+                shell::invalidate(hwnd);
+            }
         } else {
             let list_id = ui::wid("list_scroll");
-            let n = self.items.len();
+            let n = visible_idxs.len();
             let row_h = 78.0;
             let content_h = n as f32 * row_h;
             // 滚动区域比卡片列向右多出 14px：滚动条停靠在窗口右侧留白里，不再压在卡片与“关闭/删除”按钮上
@@ -1934,11 +2136,16 @@ impl MainState {
             if !mouse_in_list {
                 self.ui.blocked = true;
             }
-            // 拖动状态更新
-            self.update_drag(content, off, row_h, mouse_in_list);
+            // 拖动状态更新：搜索/筛选时顺序被打乱，暂不支持拖动排序
+            if !filtering {
+                self.update_drag(content, off, row_h, mouse_in_list);
+            } else {
+                self.drag_item = None;
+                self.drag_active = false;
+            }
             let mut acts: Vec<(usize, ItemAct)> = Vec::new();
-            for i in 0..n {
-                let row_y = content.y + i as f32 * row_h - off;
+            for (vis_pos, &i) in visible_idxs.iter().enumerate() {
+                let row_y = content.y + vis_pos as f32 * row_h - off;
                 let card = Rect::new(content.x, row_y, (content.w - 4.0).max(50.0), 68.0);
                 if card.bottom() < content.y - 1.0 || card.y > content.bottom() + 1.0 {
                     continue;
@@ -1960,7 +2167,7 @@ impl MainState {
                 let handle = Rect::new(card.x + 8.0, card.cy() - 21.0, 18.0, 42.0);
                 let h_hover = self.ui.hover(handle);
                 let hid = ui::wid(&format!("item_handle_{}", i));
-                if h_hover {
+                if h_hover && !filtering {
                     self.ui.gfx.fill_round_rect(handle, 9.0, theme.accent_soft);
                     self.ui.hover_id = Some(hid);
                     self.ui.cursor = CursorKind::SizeAll;
@@ -1973,7 +2180,7 @@ impl MainState {
                         self.ui.gfx.fill_circle(dx, dy, 1.5, dot);
                     }
                 }
-                if h_hover && self.ui.press_fresh && self.ui.lbutton_down && self.drag_item.is_none() && self.ui.press_target.is_none() && !self.busy {
+                if h_hover && !filtering && self.ui.press_fresh && self.ui.lbutton_down && self.drag_item.is_none() && self.ui.press_target.is_none() && !self.busy {
                     self.ui.press_target = Some(hid);
                     self.drag_item = Some(i);
                     self.drag_active = false;
@@ -1981,7 +2188,9 @@ impl MainState {
                     self.drag_start_y = self.ui.mouse.1 - content.y + off;
                 }
                 if h_hover {
-                    let tip = if self.settings.workspace_mode {
+                    let tip = if filtering {
+                        t("清空搜索或筛选后可按住拖动调整顺序")
+                    } else if self.settings.workspace_mode {
                         t("按住拖动调整顺序；拖到上方的分组/场景标签即可移动过去")
                     } else {
                         t("按住拖动调整顺序")
@@ -2108,7 +2317,7 @@ impl MainState {
                     acts.push((i, ItemAct::Remove));
                 }
                 // 卡片空白区域也可以按住拖动排序（控件会先占用 press_target，不会误触）
-                if card_hover && self.drag_item.is_none() && !self.busy && self.ui.press_fresh && self.ui.lbutton_down && self.ui.press_target.is_none() {
+                if card_hover && !filtering && self.drag_item.is_none() && !self.busy && self.ui.press_fresh && self.ui.lbutton_down && self.ui.press_target.is_none() {
                     let hid = ui::wid(&format!("item_handle_{}", i));
                     self.ui.press_target = Some(hid);
                     self.drag_item = Some(i);
@@ -2168,6 +2377,9 @@ impl MainState {
                             self.save_items();
                             self.manual_closed.clear();
                             self.restarting_ids.clear();
+                            let key = restart_key(&self.items[idx].entry);
+                            self.restart_attempts.remove(&key);
+                            self.restart_paused.retain(|x| x != &key);
                             self.update_polling_state();
                             let msg = if v {
                                 tf("已开启“{0}”的自动拉起：运行中意外退出会自动重新启动", &[name])
@@ -3672,6 +3884,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 shell::mouse_down(&mut st.ui, lp);
                 // 捕获鼠标：拖动列表/滚动条时即使滑出窗口外松开，也能收到 WM_LBUTTONUP
                 unsafe {
+                    if st.search_rect.contains(st.ui.mouse.0, st.ui.mouse.1) {
+                        w32::SetFocus(st.search_edit);
+                        w32::SendMessageW(st.search_edit, w32::EM_SETSEL, WPARAM(usize::MAX), LPARAM(-1));
+                    } else if w32::GetFocus() == st.search_edit {
+                        w32::SetFocus(hwnd);
+                    }
                     w32::SetCapture(hwnd);
                 }
                 shell::invalidate(hwnd);
@@ -3860,15 +4078,58 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             LRESULT(0)
         }
-        w32::WM_CTLCOLOREDIT | w32::WM_CTLCOLORSTATIC => {
-            // 主窗口内没有 EDIT 子控件，交回默认
-            unsafe { w32::DefWindowProcW(hwnd, msg, wp, lp) }
+        w32::WM_COMMAND => {
+            let notif = ((wp.0 >> 16) & 0xFFFF) as u32;
+            let id = (wp.0 & 0xFFFF) as usize;
+            if notif == 0x0300 && id == EDIT_SEARCH_ID as usize {
+                with_state(|st| {
+                    let live = ui::get_edit_text(st.search_edit);
+                    if live != st.search_query {
+                        st.search_query = live;
+                        st.drag_item = None;
+                        st.drag_active = false;
+                        st.ui.scroll_to_top(ui::wid("list_scroll"));
+                        shell::invalidate(hwnd);
+                    }
+                });
+            }
+            LRESULT(0)
         }
+        w32::WM_CTLCOLOREDIT => LRESULT(ui::handle_ctlcolor(wp, lp, (248, 250, 252), (15, 23, 42))),
+        x if x == ui::WM_APP_EDIT_KEY => {
+            let vk = wp.0 as u32;
+            with_state(|st| {
+                if vk == w32::VK_ESCAPE {
+                    st.search_query.clear();
+                    ui::set_edit_text(st.search_edit, "");
+                    st.run_filter = RunFilter::All;
+                    st.ui.scroll_to_top(ui::wid("list_scroll"));
+                    unsafe {
+                        w32::SetFocus(hwnd);
+                    }
+                    shell::invalidate(hwnd);
+                } else if vk == w32::VK_RETURN {
+                    unsafe {
+                        w32::SetFocus(hwnd);
+                    }
+                    shell::invalidate(hwnd);
+                }
+            });
+            LRESULT(0)
+        }
+        w32::WM_CTLCOLORSTATIC => unsafe { w32::DefWindowProcW(hwnd, msg, wp, lp) },
         w32::WM_KEYDOWN => {
             let vk = wp.0 as u32;
             let ctrl = unsafe { (w32::GetKeyState(w32::VK_CONTROL) as u16 & 0x8000) != 0 };
             if ctrl && vk == 'O' as u32 {
                 dispatch(hwnd, Cmd::AddApps);
+            } else if ctrl && vk == 'F' as u32 {
+                with_state(|st| {
+                    ui::focus_edit(st.search_edit);
+                    unsafe {
+                        w32::SendMessageW(st.search_edit, w32::EM_SETSEL, WPARAM(0), LPARAM(-1));
+                    }
+                });
             }
             LRESULT(0)
         }

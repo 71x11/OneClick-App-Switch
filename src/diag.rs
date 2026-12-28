@@ -20,14 +20,58 @@ pub fn tasks_file() -> std::path::PathBuf {
     dir.join("tasks.txt")
 }
 
-/// 追加一行运行日志，超过 1MB 自动轮转
+/// 运行日志单个文件上限 1MB，最多保留 3 份历史日志（run.log.1 ~ run.log.3）
+const LOG_MAX_BYTES: u64 = 1024 * 1024;
+const LOG_KEEP_OLD: usize = 3;
+
+fn rotate_log_file(path: &std::path::Path) -> Result<(), String> {
+    let oldest = path.with_extension(format!("log.{}", LOG_KEEP_OLD));
+    if oldest.exists() {
+        std::fs::remove_file(&oldest).map_err(|e| e.to_string())?;
+    }
+    for i in (2..=LOG_KEEP_OLD).rev() {
+        let from = path.with_extension(format!("log.{}", i - 1));
+        let to = path.with_extension(format!("log.{}", i));
+        if from.exists() {
+            std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    if path.exists() {
+        std::fs::rename(path, path.with_extension("log.1")).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 清空当前运行日志及所有轮转历史日志
+pub fn clear_logs() -> Result<usize, String> {
+    let path = log_file();
+    let mut removed = 0usize;
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        removed += 1;
+    }
+    for i in 1..=LOG_KEEP_OLD {
+        let old = path.with_extension(format!("log.{}", i));
+        if old.exists() {
+            std::fs::remove_file(&old).map_err(|e| e.to_string())?;
+            removed += 1;
+        }
+    }
+    // 兼容旧版本遗留的 run.log.old
+    let legacy = path.with_extension("log.old");
+    if legacy.exists() {
+        let _ = std::fs::remove_file(&legacy);
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+/// 追加一行运行日志，超过 1MB 自动轮转并保留最近 3 份历史日志
 pub fn log(msg: &str) {
     let path = log_file();
     if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 1024 * 1024 {
-            let old = path.with_extension("log.old");
-            let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(&path, &old);
+        if meta.len() > LOG_MAX_BYTES {
+            let _ = rotate_log_file(&path);
         }
     }
     let line = format!("[{}] {}\n", util::timestamp_compact(), msg);

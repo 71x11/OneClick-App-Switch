@@ -181,7 +181,7 @@ impl Engine {
                 Some((kind, action, group)) => {
                     self.tasks.push(Task { kind, action, group, raw: trimmed.to_string(), last_day_key: None, last_fired_ms: 0, last_proc_match: None });
                 }
-                None => invalid.push(format!("第 {} 行无法识别：{}", lineno + 1, trimmed)),
+                None => invalid.push(crate::l10n::tf("第 {0} 行无法识别：{1}", &[(lineno + 1).to_string(), trimmed.to_string()])),
             }
         }
         self.seen_invalid = invalid;

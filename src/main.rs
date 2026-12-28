@@ -24,6 +24,7 @@ mod theme;
 mod tracker;
 mod tray;
 mod ui;
+mod update;
 mod util;
 mod w32;
 

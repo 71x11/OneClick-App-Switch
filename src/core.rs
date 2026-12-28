@@ -1091,7 +1091,7 @@ fn launch_via_explorer(entry: &AppEntry, silent: bool) -> Result<(), String> {
 
 fn create_temporary_shortcut(entry: &AppEntry, minimized: bool) -> Result<String, String> {
     let temp = format!(
-        "{}\\OneClickApps_launch_{}.lnk",
+        "{}\\OneClickAppSwitch_launch_{}.lnk",
         std::env::temp_dir().to_string_lossy(),
         guid_new()
     );
@@ -1616,7 +1616,8 @@ pub fn set_background_priority(background: bool) {
 }
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "OneClickApps";
+const RUN_VALUE: &str = "OneClick App Switch";
+const RUN_VALUE_OLD: &str = "OneClickApps";
 
 pub fn build_auto_start_command() -> String {
     format!("\"{}\" --autostart", current_exe_path())
@@ -1631,14 +1632,14 @@ pub fn current_exe_path() -> String {
     from_wide(&buf[..n as usize])
 }
 
-fn query_run_value() -> Option<String> {
+fn query_run_value_named(value_name: &str) -> Option<String> {
     unsafe {
         let key_path = wide(RUN_KEY);
         let mut hkey: HKEY = std::ptr::null_mut();
         if w32::RegOpenKeyExW(w32::HKEY_CURRENT_USER, PCWSTR(key_path.as_ptr()), 0, w32::KEY_READ, &mut hkey) != 0 {
             return None;
         }
-        let name = wide(RUN_VALUE);
+        let name = wide(value_name);
         let mut ty: u32 = 0;
         let mut size = 0u32;
         let err = w32::RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut size);
@@ -1657,14 +1658,33 @@ fn query_run_value() -> Option<String> {
     }
 }
 
+fn query_run_value() -> Option<String> {
+    query_run_value_named(RUN_VALUE).or_else(|| query_run_value_named(RUN_VALUE_OLD))
+}
+
 pub fn is_auto_start_registered() -> bool {
     query_run_value().is_some()
 }
 
+/// 是否仍使用旧版 OneClickApps 启动项值名（需要迁移到新名）
+pub fn has_legacy_auto_start_value() -> bool {
+    query_run_value_named(RUN_VALUE).is_none() && query_run_value_named(RUN_VALUE_OLD).is_some()
+}
+
 pub fn is_auto_start_enabled() -> bool {
+    let cmd = build_auto_start_command();
     match query_run_value() {
-        Some(v) => v.trim().eq_ignore_ascii_case(&build_auto_start_command()),
+        Some(v) => v.trim().eq_ignore_ascii_case(&cmd),
         None => false,
+    }
+}
+
+/// 删除旧版本使用的 OneClickApps 启动项值名；返回是否删除或本就不存在
+pub fn remove_old_auto_start_value(hkey: HKEY) -> bool {
+    unsafe {
+        let old_name = wide(RUN_VALUE_OLD);
+        let e = w32::RegDeleteValueW(hkey, PCWSTR(old_name.as_ptr()));
+        e == 0 || e as u32 == w32::ERROR_FILE_NOT_FOUND
     }
 }
 
@@ -1691,10 +1711,18 @@ pub fn try_set_auto_start(enabled: bool) -> Result<(), String> {
             let cmd: Vec<u16> = build_auto_start_command().encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
             let e = w32::RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, w32::REG_SZ, bytes.as_ptr(), bytes.len() as u32);
-            if e == 0 { Ok(()) } else { Err(tf("{0}（错误码 {1}）", &[t("保存失败"), e.to_string()])) }
+            if e == 0 {
+                // 迁移：写入新值名后清理旧版 OneClickApps 启动项
+                let _ = remove_old_auto_start_value(hkey);
+                Ok(())
+            } else {
+                Err(tf("{0}（错误码 {1}）", &[t("保存失败"), e.to_string()]))
+            }
         } else {
             let e = w32::RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
-            if e == 0 || e as u32 == w32::ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(tf("{0}（错误码 {1}）", &[t("保存失败"), e.to_string()])) }
+            let ok_new = e == 0 || e as u32 == w32::ERROR_FILE_NOT_FOUND;
+            let ok_old = remove_old_auto_start_value(hkey);
+            if ok_new && ok_old { Ok(()) } else { Err(tf("{0}（错误码 {1}）", &[t("保存失败"), e.to_string()])) }
         };
         w32::RegCloseKey(hkey);
         res

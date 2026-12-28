@@ -162,7 +162,7 @@ fn register_embedded_font_family() {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("OneClickApps")
+        .join("OneClick App Switch")
         .join("fonts");
     let _ = std::fs::create_dir_all(&base);
     let files: [(&str, &[u8]); 3] = [
@@ -192,7 +192,7 @@ fn register_embedded_font_family() {
 fn init_shared() -> Result<(), String> {
     unsafe {
         let factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| format!("Direct2D 初始化失败: {}", e))?;
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| format!("{}: {}", crate::l10n::t("Direct2D 初始化失败"), e))?;
         // D3D11 设备 + D2D 设备：用于 DirectComposition 透明合成（支持真亚克力/毛玻璃底层）
         let mut d3d_dev: Option<ID3D11Device> = None;
         let mut fl = D3D_FEATURE_LEVEL_11_0;
@@ -221,17 +221,17 @@ fn init_shared() -> Result<(), String> {
                 None,
             );
         }
-        let d3d = d3d_dev.ok_or_else(|| "Direct3D 初始化失败".to_string())?;
-        let dxgi: IDXGIDevice = d3d.cast().map_err(|e| format!("DXGI 设备获取失败: {}", e))?;
+        let d3d = d3d_dev.ok_or_else(|| crate::l10n::t("Direct3D 初始化失败"))?;
+        let dxgi: IDXGIDevice = d3d.cast().map_err(|e| format!("{}: {}", crate::l10n::t("DXGI 设备获取失败"), e))?;
         // 设备与几何/描边样式等资源必须来自同一工厂实例，否则 EndDraw 报 D2DERR_INCOMPATIBLE_RESOURCE
-        let factory1: windows::Win32::Graphics::Direct2D::ID2D1Factory1 = factory.cast().map_err(|e| format!("Direct2D 工厂版本不匹配: {}", e))?;
+        let factory1: windows::Win32::Graphics::Direct2D::ID2D1Factory1 = factory.cast().map_err(|e| format!("{}: {}", crate::l10n::t("Direct2D 工厂版本不匹配"), e))?;
         let d2d_device: ID2D1Device =
-            factory1.CreateDevice(&dxgi).map_err(|e| format!("Direct2D 设备初始化失败: {}", e))?;
-        let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1().map_err(|e| format!("DXGI 工厂初始化失败: {}", e))?;
+            factory1.CreateDevice(&dxgi).map_err(|e| format!("{}: {}", crate::l10n::t("Direct2D 设备初始化失败"), e))?;
+        let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1().map_err(|e| format!("{}: {}", crate::l10n::t("DXGI 工厂初始化失败"), e))?;
         let dwrite: IDWriteFactory =
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| format!("DirectWrite 初始化失败: {}", e))?;
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| format!("{}: {}", crate::l10n::t("DirectWrite 初始化失败"), e))?;
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("WIC 初始化失败: {}", e))?;
+            .map_err(|e| format!("{}: {}", crate::l10n::t("WIC 初始化失败"), e))?;
 
         let mut font_family = "Resource Han Rounded CN Medium".to_string();
         register_embedded_font_family();
@@ -443,9 +443,9 @@ impl Gfx {
             };
             let swap: IDXGISwapChain1 = dxgi_factory
                 .CreateSwapChainForComposition(&dxgi_device, &desc, None)
-                .map_err(|e| format!("交换链创建失败: {}", e))?;
+                .map_err(|e| format!("{}: {}", crate::l10n::t("交换链创建失败"), e))?;
             // DirectComposition：把交换链内容挂到窗口上，支持预乘 alpha 透明（亚克力材质透出）
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device).map_err(|e| format!("DirectComposition 初始化失败: {}", e))?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device).map_err(|e| format!("{}: {}", crate::l10n::t("DirectComposition 初始化失败"), e))?;
             let dcomp_target: IDCompositionTarget = dcomp.CreateTargetForHwnd(hwnd, true).map_err(|e| e.to_string())?;
             let dcomp_visual: IDCompositionVisual = dcomp.CreateVisual().map_err(|e| e.to_string())?;
             dcomp_visual.SetContent(&swap).map_err(|e| e.to_string())?;
@@ -454,7 +454,7 @@ impl Gfx {
 
             let dc: ID2D1DeviceContext = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .map_err(|e| format!("设备上下文创建失败: {}", e))?;
+                .map_err(|e| format!("{}: {}", crate::l10n::t("设备上下文创建失败"), e))?;
             let rt: ID2D1RenderTarget = dc.cast().map_err(|e| e.to_string())?;
             let _ = rt.SetDpi(96.0, 96.0);
             let _ = rt.SetTextAntialiasMode(windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);

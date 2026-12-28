@@ -96,13 +96,39 @@ pub struct AppConfig {
 
 // ---------- 路径 ----------
 
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let from = ent.path();
+        let to = dst.join(ent.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 配置目录统一使用新软件名；首次启动时自动把旧 `OneClickApps` 目录迁移过来
 pub fn config_directory() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| {
         let mut p = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string());
         p.push_str("\\AppData\\Roaming");
         p
     });
-    PathBuf::from(base).join("OneClickApps")
+    let new_dir = PathBuf::from(&base).join("OneClick App Switch");
+    let old_dir = PathBuf::from(&base).join("OneClickApps");
+    if !new_dir.exists() && old_dir.exists() {
+        // 优先直接改名（同一卷内最快且不会留下两份）；失败时逐文件复制到新目录，并保留旧目录作为备份
+        if fs::rename(&old_dir, &new_dir).is_err() {
+            if fs::create_dir_all(&new_dir).is_ok() {
+                let _ = copy_dir_recursive(&old_dir, &new_dir);
+            }
+        }
+    }
+    new_dir
 }
 
 pub fn config_file() -> PathBuf {
@@ -179,7 +205,7 @@ fn parse_xml(input: &str) -> Result<Node, String> {
     }
     // 去掉 BOM 等空白后的根元素
     let root = stack.remove(0);
-    root.children.into_iter().next().ok_or_else(|| "空文档".to_string())
+    root.children.into_iter().next().ok_or_else(|| l10n::t("空文档"))
 }
 
 fn parse_entry(n: &Node) -> AppEntry {

@@ -14,6 +14,39 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 const CLASS_ABOUT: &str = "OneClickAppsRustAbout";
 
+#[derive(Clone)]
+struct ChangeEntry {
+    version: String,
+    date: String,
+    changes: Vec<String>,
+}
+
+fn parse_changelog(text: &str) -> Vec<ChangeEntry> {
+    let mut entries: Vec<ChangeEntry> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            if let Some(end) = line.find(']') {
+                let version = line[1..end].trim().to_string();
+                let date = line[end + 1..].trim().trim_start_matches('-').trim().to_string();
+                entries.push(ChangeEntry { version, date, changes: Vec::new() });
+                continue;
+            }
+        }
+        if let Some(last) = entries.last_mut() {
+            if let Some(rest) = line.strip_prefix("- ") {
+                last.changes.push(rest.trim().to_string());
+            } else if !line.is_empty() && !last.changes.is_empty() {
+                let n = last.changes.len() - 1;
+                last.changes[n].push(' ');
+                last.changes[n].push_str(line);
+            }
+        }
+    }
+    entries.truncate(3);
+    entries
+}
+
 struct AboutState {
     hwnd: HWND,
     owner: HWND,
@@ -24,6 +57,11 @@ struct AboutState {
     anim_on: bool,
     request_close: bool,
     logo_bmp: Option<ID2D1Bitmap>,
+    show_history: bool,
+    fitted_for: Option<bool>,
+    history: Vec<ChangeEntry>,
+    /// 当前帧绘制结束后再调整窗口尺寸（绘制过程中不能重建交换链）
+    pending_resize: Option<(i32, i32, i32, i32)>,
 }
 
 thread_local! {
@@ -114,6 +152,10 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         anim_on: false,
         request_close: false,
         logo_bmp,
+        show_history: false,
+        fitted_for: None,
+        history: parse_changelog(if crate::l10n::is_english() { include_str!("../更新日志_EN.txt") } else { include_str!("../更新日志.txt") }),
+        pending_resize: None,
     };
     STATE.with(|s| *s.borrow_mut() = Some(st));
     WIN.with(|w| w.set(hwnd.0 as isize));
@@ -128,6 +170,24 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
 impl AboutState {
     fn desc_h(&mut self, text: &str, size: f32, weight: u32, width: f32) -> f32 {
         self.ui.wrapped_size(text, size, weight, width.max(20.0)).1
+    }
+
+    fn fit_height(&mut self, hwnd: HWND, w: f32, y: f32, content_h: f32, current_h: f32) {
+        let desired = (y + content_h + 10.0 + 38.0 + 16.0).ceil().max(460.0);
+        if (desired - current_h).abs() <= 4.0 {
+            return;
+        }
+        let scale = shell::dpi_scale(hwnd);
+        let work = shell::work_area_for_window(self.owner);
+        let (nw, nh) = shell::clamp_size_to_work(
+            (w * scale).round() as i32,
+            (desired * scale).round() as i32,
+            &work,
+            12,
+        );
+        let (nx, ny) = shell::center_on_owner(self.owner, nw, nh);
+        // 不在绘制中途重建交换链，等本帧 Present 完成后在 render() 中调整窗口
+        self.pending_resize = Some((nx, ny, nw, nh));
     }
 
     fn frame(&mut self) {
@@ -261,7 +321,65 @@ impl AboutState {
         let h3 = 15.0 + lh15 + 10.0 + tips_h + 15.0;
 
         let total = h1 + gap + h2 + gap + h3 + 8.0;
+
+        // 首次显示及切换“软件介绍 / 更新记录”视图时按内容自适应窗口高度
+        if !self.show_history && self.fitted_for != Some(false) && !maximized {
+            self.fitted_for = Some(false);
+            self.fit_height(hwnd, w, y, total, h);
+        }
+
         let sid = ui::wid("about_scroll");
+        if self.show_history {
+            let hist_title = t("更新记录");
+            let hist_sub = t("最近 3 次更新");
+            let sub_h = self.desc_h(&hist_sub, 12.0, 400, iw);
+            let history = self.history.clone();
+            let mut hist_h = 15.0 + lh15 + 6.0 + sub_h + 12.0;
+            for (ei, ent) in history.iter().enumerate() {
+                hist_h += self.ui.line_h(13.5, 700) + 6.0;
+                for ch in &ent.changes {
+                    hist_h += self.desc_h(ch, 12.0, 400, (iw - 16.0).max(60.0)) + 4.0;
+                }
+                if ei + 1 < history.len() {
+                    hist_h += 8.0;
+                }
+            }
+            hist_h += 10.0;
+            let hist_total = hist_h + 8.0;
+            if self.fitted_for != Some(true) && !maximized {
+                self.fitted_for = Some(true);
+                self.fit_height(hwnd, w, y, hist_total, h);
+            }
+            let off = self.ui.begin_scroll(sid, area, hist_total, area.h, false);
+            let mut cy = area.y - off;
+            if cy < area.bottom() + 20.0 && cy + hist_h > area.y - 20.0 {
+                self.ui.card(&theme, Rect::new(card_x, cy, card_w, hist_h), 20.0);
+                self.ui.gfx.draw_text_in(Rect::new(ix, cy + 15.0, iw, lh15 + 2.0), &hist_title, 15.0, 700, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, false);
+                self.ui.gfx.draw_text_in(Rect::new(ix, cy + 15.0 + lh15 + 6.0, iw, sub_h + 1.0), &hist_sub, 12.0, 400, theme::TEXT_SLATE, HAlign::Left, VAlign::Top, true, false);
+                let mut yy = cy + 15.0 + lh15 + 6.0 + sub_h + 12.0;
+                for (ei, ent) in history.iter().enumerate() {
+                    let vh = self.ui.line_h(13.5, 700);
+                    let heading = tf("版本 {0} · {1}", &[ent.version.clone(), ent.date.clone()]);
+                    self.ui.gfx.draw_text_in(Rect::new(ix, yy, iw, vh + 1.0), &heading, 13.5, 700, theme.accent_text, HAlign::Left, VAlign::Top, false, true);
+                    yy += vh + 6.0;
+                    for ch in &ent.changes {
+                        let dh = self.desc_h(ch, 12.0, 400, (iw - 16.0).max(60.0));
+                        if yy < area.bottom() + 20.0 && yy + dh > area.y - 20.0 {
+                            self.ui.gfx.fill_circle(ix + 3.0, yy + 8.0, 2.2, theme.accent);
+                            self.ui.gfx.draw_text_in(Rect::new(ix + 14.0, yy, (iw - 14.0).max(60.0), dh + 2.0), ch, 12.0, 400, theme::TEXT_BODY, HAlign::Left, VAlign::Top, true, false);
+                        }
+                        yy += dh + 4.0;
+                    }
+                    if ei + 1 < history.len() {
+                        if yy < area.bottom() + 20.0 && yy + 1.0 > area.y - 20.0 {
+                            self.ui.gfx.fill_round_rect(Rect::new(ix, yy + 3.0, iw, 1.0), 0.5, theme.subtle_border);
+                        }
+                        yy += 8.0;
+                    }
+                }
+            }
+            self.ui.end_scroll(&theme, sid);
+        } else {
         let off = self.ui.begin_scroll(sid, area, total, area.h, false);
         let mut cy = area.y - off;
 
@@ -328,6 +446,7 @@ impl AboutState {
             }
         }
         self.ui.end_scroll(&theme, sid);
+        }
 
         // ===== 底部 =====
         let dy2 = slide(150, 6.0, &mut self.ui);
@@ -337,8 +456,17 @@ impl AboutState {
             let done_lbl = t("知道了");
             let dw = (self.ui.text_w(&done_lbl, 13.0, 600) + 36.0).max(96.0);
             let done_r = Rect::new(root_x + root_w - dw - 14.0, fy, dw, 38.0);
-            let st_w = (done_r.x - 12.0 - root_x).max(40.0);
+            let hist_lbl = if self.show_history { t("返回") } else { t("更新记录") };
+            let hw = (self.ui.text_w(&hist_lbl, 13.0, 600) + 32.0).max(104.0);
+            let hist_r = Rect::new(done_r.x - 8.0 - hw, fy, hw, 38.0);
+            let st_w = (hist_r.x - 12.0 - root_x).max(40.0);
             self.ui.gfx.draw_text_in(Rect::new(root_x, fy, st_w, 38.0), &foot_l, 11.5, 400, theme::TEXT_TERTIARY, HAlign::Left, VAlign::Center, false, true);
+            let hist_tip = if self.show_history { t("返回软件介绍") } else { t("查看最近 3 次更新记录") };
+            if self.ui.button_ex(&theme, ui::wid("btn_about_history"), hist_r, &hist_lbl, 13.0, BtnKind::Secondary, BtnIcon::None, true, Some(&hist_tip)) {
+                self.show_history = !self.show_history;
+                self.ui.scroll_to_top(sid);
+                shell::invalidate(hwnd);
+            }
             if self.ui.button_ex(&theme, ui::wid("btn_about_done"), done_r, &done_lbl, 13.0, BtnKind::Primary, BtnIcon::None, true, None) {
                 self.request_close = true;
             }
@@ -351,19 +479,30 @@ impl AboutState {
 }
 
 fn render(hwnd: HWND) {
-    let close = STATE.with(|s| {
+    let (close, resize) = STATE.with(|s| {
         let mut b = match s.try_borrow_mut() {
             Ok(b) => b,
-            Err(_) => return false,
+            Err(_) => return (false, None),
         };
-        let Some(st) = b.as_mut() else { return false };
+        let Some(st) = b.as_mut() else { return (false, None) };
         st.frame();
-        st.request_close
+        (st.request_close, st.pending_resize.take())
     });
     if close {
         unsafe {
             w32::DestroyWindow(hwnd);
         }
+        return;
+    }
+    if let Some((x, y, w, h)) = resize {
+        unsafe {
+            w32::SetWindowPos(hwnd, HWND(std::ptr::null_mut()), x, y, w, h, w32::SWP_NOZORDER | w32::SWP_NOACTIVATE);
+        }
+        with_state(|st| {
+            st.ui.on_resize();
+            st.ui.scroll_to_top(ui::wid("about_scroll"));
+        });
+        shell::invalidate(hwnd);
     }
 }
 
