@@ -1,0 +1,654 @@
+// 管理员工作进程：管理员身份启动时，界面仍以普通权限运行（保证拖放可用），
+// 当前进程退化为隐藏的管理员工作进程，通过命名管道替界面执行启动/关闭。
+use crate::config::AppEntry;
+use crate::core::{self, CloseResult, LaunchResult};
+use crate::l10n::t;
+use crate::util::{from_wide, to_wide};
+use crate::w32;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+
+const CMD_LAUNCH: u8 = 1;
+const CMD_CLOSE: u8 = 2;
+const CMD_SHUTDOWN: u8 = 3;
+const CMD_CLOSE_INTERACTIVE: u8 = 4;
+const CMD_CLOSE_INTERACTIVE_NO_CONFIRM: u8 = 5;
+const SHOW_EVENT_NAME: &str = "OneClickApps_ShowWindow_Event";
+
+fn session_id() -> u32 {
+    let mut sid = 0u32;
+    unsafe {
+        w32::ProcessIdToSessionId(std::process::id(), &mut sid);
+    }
+    sid
+}
+
+fn user_name() -> String {
+    std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string())
+}
+
+pub fn pipe_name() -> String {
+    let u = user_name();
+    let safe: String = u.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let safe = if safe.is_empty() { "user".to_string() } else { safe };
+    format!("OneClickApps_Worker_v2_{}_{}", session_id(), safe)
+}
+
+pub fn full_pipe_path() -> String {
+    format!("\\\\.\\pipe\\{}", pipe_name())
+}
+
+fn worker_mutex_name() -> String {
+    let safe: String = user_name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    format!("OneClickApps_Worker_Mutex_v2_{}_{}", session_id(), safe)
+}
+
+fn worker_disabled() -> bool {
+    std::env::var("ONECLICKAPPS_NO_WORKER").map(|v| v == "1").unwrap_or(false)
+}
+
+// ---------------- 管道读写辅助 ----------------
+
+fn write_all(h: HANDLE, data: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < data.len() {
+        let mut written: u32 = 0;
+        let ok = unsafe { w32::WriteFile(h, data[off..].as_ptr() as *const std::ffi::c_void, (data.len() - off) as u32, &mut written, std::ptr::null_mut()) };
+        if ok == 0 || written == 0 {
+            return false;
+        }
+        off += written as usize;
+    }
+    true
+}
+
+fn read_exact(h: HANDLE, buf: &mut [u8]) -> bool {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let mut got: u32 = 0;
+        let ok = unsafe { w32::ReadFile(h, buf[off..].as_mut_ptr() as *mut std::ffi::c_void, (buf.len() - off) as u32, &mut got, std::ptr::null_mut()) };
+        if ok == 0 || got == 0 {
+            return false;
+        }
+        off += got as usize;
+    }
+    true
+}
+
+fn write_string(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut len = bytes.len();
+    loop {
+        let mut b = (len & 0x7F) as u8;
+        len >>= 7;
+        if len != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn write_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_entry(out: &mut Vec<u8>, e: &AppEntry) {
+    write_string(out, &e.id);
+    write_string(out, &e.name);
+    write_string(out, &e.executable_path);
+    write_string(out, &e.arguments);
+    write_string(out, &e.working_directory);
+    write_string(out, &e.shortcut_path);
+    out.push(if e.silent_launch { 1 } else { 0 });
+    out.push(if e.tray_on_silent { 1 } else { 0 });
+}
+
+// ---------------- 客户端（界面进程用） ----------------
+
+fn wait_pipe(timeout_ms: u32) -> bool {
+    let w = to_wide(&full_pipe_path());
+    unsafe { w32::WaitNamedPipeW(PCWSTR(w.as_ptr()), timeout_ms) != 0 }
+}
+
+/// 是否曾经成功连上过管理员工作进程（对应原版 C# 的 _workerSeen）
+static WORKER_SEEN: AtomicBool = AtomicBool::new(false);
+
+fn open_pipe(access: u32, connect_timeout_ms: u32) -> Option<HANDLE> {
+    let w = to_wide(&full_pipe_path());
+    let start = Instant::now();
+    loop {
+        let h = unsafe {
+            w32::CreateFileW(
+                PCWSTR(w.as_ptr()),
+                access,
+                w32::FILE_SHARE_READ | w32::FILE_SHARE_WRITE,
+                std::ptr::null(),
+                w32::OPEN_EXISTING,
+                0,
+                w32::INVALID_HANDLE_VALUE,
+            )
+        };
+        if !h.is_invalid() && h != w32::INVALID_HANDLE_VALUE {
+            return Some(h);
+        }
+        let err = unsafe { w32::GetLastError() };
+        if err != w32::ERROR_PIPE_BUSY {
+            if start.elapsed().as_millis() as u32 >= connect_timeout_ms {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        let remain = connect_timeout_ms.saturating_sub(start.elapsed().as_millis() as u32);
+        if remain == 0 || !wait_pipe(remain.min(500)) {
+            if start.elapsed().as_millis() as u32 >= connect_timeout_ms {
+                return None;
+            }
+            continue;
+        }
+    }
+}
+
+pub fn notify_shutdown() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if worker_disabled() {
+        return;
+    }
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // 与原版 ElevationWorker.NotifyShutdown 一致：从未见过工作进程且管道不存在时直接返回，不白白等待
+    let seen = WORKER_SEEN.load(Ordering::SeqCst);
+    if !seen && !wait_pipe(0) {
+        return;
+    }
+    for _ in 0..24 {
+        if wait_pipe(0) {
+            if let Some(h) = open_pipe(w32::GENERIC_WRITE, 300) {
+                write_all(h, &[CMD_SHUTDOWN]);
+                unsafe {
+                    w32::CloseHandle(h);
+                }
+                return;
+            }
+        } else if seen {
+            // 之前见过工作进程但管道已消失：说明它已退出，无需再等
+            return;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn try_send(command: u8, entries: &[AppEntry]) -> Option<(i32, i32, i32, i32, Vec<String>)> {
+    let timeout = 600u32;
+    if !wait_pipe(timeout) {
+        return None;
+    }
+    let h = open_pipe(w32::GENERIC_READ | w32::GENERIC_WRITE, 1500)?;
+    WORKER_SEEN.store(true, Ordering::SeqCst);
+    let mut req: Vec<u8> = Vec::new();
+    req.push(command);
+    write_i32(&mut req, entries.len() as i32);
+    for e in entries {
+        write_entry(&mut req, e);
+    }
+    if !write_all(h, &req) {
+        unsafe {
+            w32::CloseHandle(h);
+        }
+        return None;
+    }
+    // 读取响应：byte ok (+ 失败时的错误字符串)
+    let mut okb = [0u8; 1];
+    if !read_exact(h, &mut okb) {
+        unsafe {
+            w32::CloseHandle(h);
+        }
+        return None;
+    }
+    if okb[0] != 1 {
+        let _ = read_exact(h, &mut [0u8; 1]);
+        unsafe {
+            w32::CloseHandle(h);
+        }
+        return None;
+    }
+    let mut nums = [0u8; 16];
+    if !read_exact(h, &mut nums) {
+        unsafe {
+            w32::CloseHandle(h);
+        }
+        return None;
+    }
+    let a = i32::from_le_bytes([nums[0], nums[1], nums[2], nums[3]]);
+    let b = i32::from_le_bytes([nums[4], nums[5], nums[6], nums[7]]);
+    let c = i32::from_le_bytes([nums[8], nums[9], nums[10], nums[11]]);
+    let count = i32::from_le_bytes([nums[12], nums[13], nums[14], nums[15]]).max(0);
+    let mut errors = Vec::new();
+    for _ in 0..count {
+        let mut len = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let mut b = [0u8; 1];
+            if !read_exact(h, &mut b) {
+                unsafe {
+                    w32::CloseHandle(h);
+                }
+                return None;
+            }
+            len |= ((b[0] & 0x7F) as usize) << shift;
+            if b[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 35 {
+                break;
+            }
+        }
+        let mut data = vec![0u8; len];
+        if len > 0 && !read_exact(h, &mut data) {
+            unsafe {
+                w32::CloseHandle(h);
+            }
+            return None;
+        }
+        errors.push(String::from_utf8_lossy(&data).to_string());
+    }
+    unsafe {
+        w32::CloseHandle(h);
+    }
+    Some((a, b, c, 0, errors))
+}
+
+fn merge_result(dst: &mut LaunchResult, src: LaunchResult) {
+    dst.started += src.started;
+    dst.skipped += src.skipped;
+    dst.failed += src.failed;
+    dst.focused += src.focused;
+    dst.errors.extend(src.errors);
+}
+
+fn launch_elevated_pending(pending: &[AppEntry], result: &mut LaunchResult) {
+    if pending.is_empty() {
+        return;
+    }
+    if !worker_disabled() {
+        if let Some((started, skipped, failed, focused, errors)) = try_send(CMD_LAUNCH, pending) {
+            result.started += started;
+            result.skipped += skipped;
+            result.failed += failed;
+            result.focused += focused;
+            result.errors.extend(errors);
+            return;
+        }
+    }
+    // 没有管理员工作进程：按桌面双击方式走 ShellExecuteEx("open")，由 Windows 决定是否弹 UAC
+    merge_result(result, core::launch_entries_shell(pending));
+}
+
+pub fn launch_entries_smart(entries: &[AppEntry]) -> LaunchResult {
+    // 普通应用一律由当前普通权限界面进程直接启动（与桌面双击同一会话/桌面），
+    // 避免被管理员工作进程或 explorer 转发带到后台不可见状态；只有需要提权的应用才交给工作进程。
+    let split = core::launch_entries_ui_split(entries, false);
+    let mut result = split.result;
+    launch_elevated_pending(&split.elevated_pending, &mut result);
+    result
+}
+
+/// 游戏模式退出后的恢复：同样先由界面直接拉起普通应用，残留无窗口进程也会重新拉起一次
+pub fn launch_entries_for_restore_smart(entries: &[AppEntry]) -> LaunchResult {
+    let split = core::launch_entries_ui_split(entries, true);
+    let mut result = split.result;
+    launch_elevated_pending(&split.elevated_pending, &mut result);
+    result
+}
+
+pub fn close_entries_smart(entries: &[AppEntry], interactive: bool, confirm_force_close: bool) -> CloseResult {
+    if !worker_disabled() {
+        let cmd = if !interactive {
+            CMD_CLOSE
+        } else if confirm_force_close {
+            CMD_CLOSE_INTERACTIVE
+        } else {
+            CMD_CLOSE_INTERACTIVE_NO_CONFIRM
+        };
+        if let Some((closed, not_running, failed, cancelled, errors)) = try_send(cmd, entries) {
+            return CloseResult { closed, not_running, failed, cancelled, errors };
+        }
+    }
+    core::close_entries(entries, interactive, confirm_force_close)
+}
+
+// ---------------- 服务端（管理员工作进程） ----------------
+
+fn create_pipe_instance() -> Option<HANDLE> {
+    let w = to_wide(&full_pipe_path());
+    let h = unsafe {
+        w32::CreateNamedPipeW(
+            PCWSTR(w.as_ptr()),
+            w32::PIPE_ACCESS_DUPLEX,
+            w32::PIPE_TYPE_BYTE | w32::PIPE_READMODE_BYTE | w32::PIPE_WAIT,
+            4,
+            4096,
+            4096,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if h.is_invalid() || h == w32::INVALID_HANDLE_VALUE {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+fn handle_client(h: HANDLE, shutdown: &AtomicBool) {
+    let mut cmd = [0u8; 1];
+    if !read_exact(h, &mut cmd) {
+        return;
+    }
+    let command = cmd[0];
+    if command == CMD_SHUTDOWN {
+        shutdown.store(true, Ordering::SeqCst);
+        return;
+    }
+    if command != CMD_LAUNCH && command != CMD_CLOSE && command != CMD_CLOSE_INTERACTIVE && command != CMD_CLOSE_INTERACTIVE_NO_CONFIRM {
+        let mut out = Vec::new();
+        out.push(0u8);
+        write_string(&mut out, &t("未知命令"));
+        write_all(h, &out);
+        return;
+    }
+    let mut count_buf = [0u8; 4];
+    if !read_exact(h, &mut count_buf) {
+        return;
+    }
+    let count = i32::from_le_bytes(count_buf).max(0);
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let mut fields: [String; 6] = Default::default();
+        let mut bad = false;
+        for f in fields.iter_mut() {
+            let mut len: usize = 0;
+            let mut shift = 0u32;
+            loop {
+                let mut b = [0u8; 1];
+                if !read_exact(h, &mut b) {
+                    bad = true;
+                    break;
+                }
+                len |= ((b[0] & 0x7F) as usize) << shift;
+                if b[0] & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift > 35 {
+                    break;
+                }
+            }
+            if bad {
+                break;
+            }
+            let mut data = vec![0u8; len];
+            if len > 0 && !read_exact(h, &mut data) {
+                bad = true;
+                break;
+            }
+            *f = String::from_utf8_lossy(&data).to_string();
+        }
+        let mut flags = [0u8; 2];
+        if bad || !read_exact(h, &mut flags) {
+            break;
+        }
+        entries.push(AppEntry {
+            id: std::mem::take(&mut fields[0]),
+            name: std::mem::take(&mut fields[1]),
+            executable_path: std::mem::take(&mut fields[2]),
+            arguments: std::mem::take(&mut fields[3]),
+            working_directory: std::mem::take(&mut fields[4]),
+            shortcut_path: std::mem::take(&mut fields[5]),
+            silent_launch: flags[0] != 0,
+            tray_on_silent: flags[1] != 0,
+            is_game: false,
+            auto_restart: false,
+        });
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    if command == CMD_LAUNCH {
+        let r = core::launch_entries_elevated_direct(&entries);
+        out.push(1);
+        write_i32(&mut out, r.started);
+        write_i32(&mut out, r.skipped);
+        write_i32(&mut out, r.failed);
+        write_i32(&mut out, r.focused);
+        write_i32(&mut out, r.errors.len() as i32);
+        for e in &r.errors {
+            write_string(&mut out, e);
+        }
+    } else {
+        let interactive = command == CMD_CLOSE_INTERACTIVE || command == CMD_CLOSE_INTERACTIVE_NO_CONFIRM;
+        let confirm_force_close = command == CMD_CLOSE_INTERACTIVE;
+        let r = core::close_entries(&entries, interactive, confirm_force_close);
+        out.push(1);
+        write_i32(&mut out, r.closed);
+        write_i32(&mut out, r.not_running);
+        write_i32(&mut out, r.failed);
+        write_i32(&mut out, r.cancelled);
+        write_i32(&mut out, r.errors.len() as i32);
+        for e in &r.errors {
+            write_string(&mut out, e);
+        }
+    }
+    write_all(h, &out);
+}
+
+fn has_other_same_exe_process() -> bool {
+    let self_exe = core::current_exe_path();
+    let self_name = crate::util::file_name(&self_exe).to_lowercase();
+    let me = std::process::id();
+    let snap = core::process_snapshot();
+    if snap.is_empty() {
+        return true;
+    }
+    for p in snap {
+        if p.pid == me {
+            continue;
+        }
+        if p.exe.to_lowercase() != self_name {
+            continue;
+        }
+        match core::process_image_path(p.pid) {
+            core::ImagePath::Path(path) => {
+                if path.to_lowercase() == self_exe.to_lowercase() {
+                    return true;
+                }
+            }
+            core::ImagePath::NoAccess => return true,
+            core::ImagePath::Gone => {}
+        }
+    }
+    false
+}
+
+pub fn run_worker_server() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let mut last_activity = Instant::now();
+    let (tx, rx) = mpsc::channel::<bool>();
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let Some(pipe) = create_pipe_instance() else {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let tx2 = tx.clone();
+        let pipe_addr = pipe.0 as usize;
+        let acceptor = thread::spawn(move || {
+            let h = HANDLE(pipe_addr as *mut std::ffi::c_void);
+            let ok = unsafe { w32::ConnectNamedPipe(h, std::ptr::null_mut()) };
+            let connected = if ok != 0 {
+                true
+            } else {
+                let err = unsafe { w32::GetLastError() };
+                err == w32::ERROR_PIPE_CONNECTED || err == w32::ERROR_IO_PENDING
+            };
+            let _ = tx2.send(connected);
+        });
+
+        // 等待连接（带超时，以便检查退出条件）
+        let mut connected = false;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(ok) => {
+                    connected = ok;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if shutdown.load(Ordering::SeqCst) || crate::quit_flag::is_set() {
+                        shutdown.store(true, Ordering::SeqCst);
+                        poke_pipe();
+                        break;
+                    }
+                    if started.elapsed().as_secs() > 8 && last_activity.elapsed().as_secs() > 10 && !has_other_same_exe_process() {
+                        shutdown.store(true, Ordering::SeqCst);
+                        poke_pipe();
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = acceptor.join();
+        if shutdown.load(Ordering::SeqCst) {
+            unsafe {
+                w32::DisconnectNamedPipe(pipe);
+                w32::CloseHandle(pipe);
+            }
+            break;
+        }
+        if connected {
+            last_activity = Instant::now();
+            handle_client(pipe, &shutdown);
+            last_activity = Instant::now();
+        }
+        unsafe {
+            w32::DisconnectNamedPipe(pipe);
+            w32::CloseHandle(pipe);
+        }
+    }
+}
+
+fn poke_pipe() {
+    let w = to_wide(&full_pipe_path());
+    unsafe {
+        let h = w32::CreateFileW(
+            PCWSTR(w.as_ptr()),
+            w32::GENERIC_WRITE,
+            w32::FILE_SHARE_READ | w32::FILE_SHARE_WRITE,
+            std::ptr::null(),
+            w32::OPEN_EXISTING,
+            0,
+            w32::INVALID_HANDLE_VALUE,
+        );
+        if !h.is_invalid() && h != w32::INVALID_HANDLE_VALUE {
+            w32::CloseHandle(h);
+        }
+    }
+}
+
+fn signal_ui_show() {
+    let w = to_wide(SHOW_EVENT_NAME);
+    unsafe {
+        let h = w32::OpenEventW(w32::EVENT_MODIFY_STATE, 0, PCWSTR(w.as_ptr()));
+        if !h.is_invalid() && h != w32::INVALID_HANDLE_VALUE {
+            w32::SetEvent(h);
+            w32::CloseHandle(h);
+        }
+    }
+}
+
+fn launch_medium_ui(auto_start: bool) -> Result<String, String> {
+    let exe_path = core::current_exe_path();
+    let shortcut = format!("{}\\OneClickApps_ui_{}.lnk", std::env::temp_dir().to_string_lossy(), crate::util::guid_new());
+    let args = if auto_start { "--ui --autostart" } else { "--ui" };
+    core::create_shortcut(&shortcut, &exe_path, args, &crate::util::parent_dir(&exe_path)).map_err(|_| t("无法创建界面启动快捷方式"))?;
+
+    let mut win_dir = vec![0u16; 520];
+    let n = unsafe { w32::GetWindowsDirectoryW(windows::core::PWSTR(win_dir.as_mut_ptr()), 520) };
+    let win_dir_s = if n > 0 { from_wide(&win_dir[..n as usize]) } else { "C:\\Windows".to_string() };
+    let cmdline = format!("\"{}\\explorer.exe\" \"{}\"", win_dir_s, shortcut);
+    let mut cmd_w = to_wide(&cmdline);
+    let mut si: windows::Win32::System::Threading::STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32;
+    let mut pi: windows::Win32::System::Threading::PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        w32::CreateProcessW(
+            PCWSTR::null(),
+            windows::core::PWSTR(cmd_w.as_mut_ptr()),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        ) != 0
+    };
+    if !ok {
+        let _ = std::fs::remove_file(&shortcut);
+        return Err(t("无法启动普通权限界面"));
+    }
+    unsafe {
+        w32::WaitForSingleObject(pi.hProcess, 1500);
+        w32::CloseHandle(pi.hProcess);
+        w32::CloseHandle(pi.hThread);
+    }
+    let sc = shortcut.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(8));
+        let _ = std::fs::remove_file(&sc);
+    });
+    Ok(shortcut)
+}
+
+/// 管理员进程入口：尝试作为隐藏工作进程运行；返回 false 表示应退回直接显示界面。
+pub fn try_run_elevated_host(args: &[String]) -> bool {
+    let auto_start = args.iter().any(|a| a.eq_ignore_ascii_case("--autostart"));
+    let mname = to_wide(&worker_mutex_name());
+    unsafe {
+        let mutex = w32::CreateMutexW(std::ptr::null(), 1, PCWSTR(mname.as_ptr()));
+        if mutex.is_invalid() || mutex == w32::INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let already = w32::GetLastError() == w32::ERROR_ALREADY_EXISTS;
+        if already {
+            signal_ui_show();
+            w32::CloseHandle(mutex);
+            return true;
+        }
+        // 首次创建：自己持有互斥体，结束时关闭句柄即可释放
+        let shortcut = match launch_medium_ui(auto_start) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                w32::CloseHandle(mutex);
+                return false;
+            }
+        };
+        run_worker_server();
+        if let Some(s) = shortcut {
+            let _ = std::fs::remove_file(s);
+        }
+        w32::CloseHandle(mutex);
+        true
+    }
+}
