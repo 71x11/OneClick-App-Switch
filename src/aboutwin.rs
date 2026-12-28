@@ -21,24 +21,29 @@ struct ChangeEntry {
     changes: Vec<String>,
 }
 
-fn changelog_section() -> &'static str {
-    let raw = include_str!("../更新日志.txt");
-    let marker = "==================== 英文版更新日志 / English Changelog ====================";
-    let (zh, en) = raw.split_once(marker).unwrap_or((raw, raw));
-    if crate::l10n::is_english() { en } else { zh }
-}
+const CHANGELOG_EN_SEPARATOR: &str = "==================== English ====================";
 
 fn parse_changelog(text: &str) -> Vec<ChangeEntry> {
+    let want_english = crate::l10n::is_english();
+    let mut in_english = false;
     let mut entries: Vec<ChangeEntry> = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
+        if line == CHANGELOG_EN_SEPARATOR {
+            in_english = true;
+            continue;
+        }
         if line.starts_with('[') {
             if let Some(end) = line.find(']') {
                 let version = line[1..end].trim().to_string();
                 let date = line[end + 1..].trim().trim_start_matches('-').trim().to_string();
                 entries.push(ChangeEntry { version, date, changes: Vec::new() });
+                in_english = false;
                 continue;
             }
+        }
+        if in_english != want_english {
+            continue;
         }
         if let Some(last) = entries.last_mut() {
             if let Some(rest) = line.strip_prefix("- ") {
@@ -161,7 +166,7 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         logo_bmp,
         show_history: false,
         fitted_for: None,
-        history: parse_changelog(changelog_section()),
+        history: parse_changelog(include_str!("../更新日志.txt")),
         pending_resize: None,
     };
     STATE.with(|s| *s.borrow_mut() = Some(st));

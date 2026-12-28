@@ -1,20 +1,44 @@
 应用一键开关 更新日志
 
+[1.1.5] - 2026-12-29
+- 调整更新日志排版：中英文日志按版本成对排列，每个版本中文记录在上、分隔号隔开、英文记录在下；软件介绍窗口的“更新记录”按当前语言只读取对应部分
+- README 版本号同步更新
+
+==================== English ====================
+- Reorganized the changelog layout: Chinese and English entries are now paired by version, with the Chinese record on top, a separator in the middle, and the English record below; the About window's "Changelog" view reads only the section for the current language
+- Updated the README version number
+
 [1.1.4] - 2026-12-29
 - 更新日志改为单文件中英文双语：英文内容接在中文下方并用分隔线隔开，不再单独保留《更新日志_EN.txt》；英文模式软件介绍窗口的“更新记录”仍读取英文部分
 - README 更新日志链接统一指向《更新日志.txt》，版本号同步更新
+
+==================== English ====================
+- Merged the changelogs into one bilingual file: English entries now follow the Chinese entries below a separator, and the separate "更新日志_EN.txt" file was removed; the English About window's "Changelog" view still reads the English section
+- README changelog links now point to 更新日志.txt, and the version number was updated
 
 [1.1.3] - 2026-12-29
 - 补全英文模式：翻译剩余错误提示与任务解析提示，软件介绍窗口的“更新记录”在英文模式下显示英文日志
 - 软件介绍窗口在“软件介绍 / 更新记录”视图间切换时按内容重新自适应高度，消除更新记录页底部的多余空白
 - 新增英文版更新日志并同步维护中英文双语更新记录；README 同步更新版本号与更新日志链接
 
+==================== English ====================
+- Completed English mode: translated remaining error and task parsing messages; the "Changelog" view in the About window now shows the English changelog when the UI is in English
+- The About window now re-fits its height to content when switching between the About and Changelog views, removing extra blank space below the changelog
+- Added an English changelog maintained alongside the Chinese changelog; updated the README version and changelog links
+
 [1.1.2] - 2026-12-29
 - 修复“打开下载页面”按钮在未发现新版本时不可点击、点了没反应的问题：现在随时可打开 GitHub Releases 发布页，有新版本时直接打开对应发布页面
 - 优化“检查更新”结果提示：本地版本比 GitHub 新时明确显示“GitHub 最新为 vX，当前本地 vY（本地版本更新，尚未发布）”，不再笼统显示“已是最新版本”
 
+==================== English ====================
+- Fixed the "Open Download Page" button being disabled and unresponsive when no new version was found: it now always opens the GitHub Releases page, going straight to the matching release page when an update is available
+- Improved the "Check for Updates" result message: when the local version is newer than GitHub, it now clearly says "GitHub latest is vX; local version is vY (local build is newer and not published yet)" instead of a generic "You are on the latest version"
+
 [1.1.1] - 2026-12-29
 - 修复“检查更新”仍使用旧 GitHub 用户名的问题，仓库地址更新为 Allezs/OneClick-App-Switch
+
+==================== English ====================
+- Fixed "Check for Updates" still using the old GitHub username; updated the repository URL to Allezs/OneClick-App-Switch
 
 [1.1.0] - 2026-12-28
 - 自动拉起新增“防崩溃循环”保护：同一应用在 60 秒内自动拉起 3 次后仍反复退出时暂停自动拉起并弹出提示，手动启动该应用后恢复
@@ -25,11 +49,26 @@
 - 增强运行日志管理：单份日志超过 1MB 自动轮转并保留最近 3 份，新增“清空运行日志”与“打开配置目录”
 - README 同步更新配置目录路径与版本号
 
+==================== English ====================
+- Added crash-loop protection to auto-restart: if an app auto-restarts 3 times within 60 seconds and still keeps exiting, auto-restart is paused with a notification and resumes after the app is started manually
+- Finished the rename cleanup: config folder, font cache, and startup entry are now migrated to OneClick App Switch; on first launch old config is migrated automatically and the old startup entry is removed
+- About window height now adapts to its content, reducing empty space at the bottom; added a "Changelog" button next to "Got it" that shows the 3 most recent updates
+- Added a search box and running-status filter (All / Running / Not running) to the main window, with Ctrl+F to focus search and Esc to clear
+- Added "Check for Updates" to Settings to query the latest GitHub Releases version and open the release page for download
+- Improved run log management: single log files over 1 MB rotate automatically with the latest 3 kept; added "Clear Run Log" and "Open Config Folder"
+- Updated README with the new config folder path and version number
+
 [1.0.1] - 2026-12-28
 - 英文软件名改为“OneClick App Switch”，同步更新英文界面、窗口标题、托盘提示、诊断报告与软件介绍页；修复英文软件介绍页功能名称与副标题截断、内容被裁切的问题
 - 中文模式界面继续显示“应用一键开关”
 - 软件目录与可执行文件同步更名为 OneClick App Switch
 - 软件介绍页版本号改为读取 Cargo.toml 版本（v1.0.1），exe 文件属性同步版本号与名称
+
+==================== English ====================
+- Changed the English app name to "OneClick App Switch" and updated the English UI, window titles, tray tooltip, diagnostics report, and About window; fixed truncated feature names/subtitles and clipped content in the English About window
+- The Chinese UI continues to show "应用一键开关"
+- Renamed the project folder and executable to OneClick App Switch
+- About window now reads its version number from Cargo.toml (v1.0.1); executable file properties now use the same version and name
 
 [1.0.0] - 2026-12-28
 - 新增“软件介绍”按钮与独立介绍窗口，支持中英文界面、内容滚动，并实时跟随皮肤、主题色与透明度切换
@@ -42,42 +81,7 @@
 - 增强关闭逻辑：递归结束进程树，减少进程残留
 - 内置调试模式、功能自检、定时/触发任务、工作集与游戏模式等能力
 
-==================== 英文版更新日志 / English Changelog ====================
-
-OneClick App Switch Changelog
-
-[1.1.4] - 2026-12-29
-- Merged the changelogs into one bilingual file: English entries now follow the Chinese entries below a separator, and the separate "更新日志_EN.txt" file was removed; the English About window's "Changelog" view still reads the English section
-- README changelog links now point to 更新日志.txt, and the version number was updated
-
-[1.1.3] - 2026-12-29
-- Completed English mode: translated remaining error and task parsing messages; the "Changelog" view in the About window now shows the English changelog when the UI is in English
-- The About window now re-fits its height to content when switching between the About and Changelog views, removing extra blank space below the changelog
-- Added an English changelog maintained alongside the Chinese changelog; updated the README version and changelog links
-
-[1.1.2] - 2026-12-29
-- Fixed the "Open Download Page" button being disabled and unresponsive when no new version was found: it now always opens the GitHub Releases page, going straight to the matching release page when an update is available
-- Improved the "Check for Updates" result message: when the local version is newer than GitHub, it now clearly says "GitHub latest is vX; local version is vY (local build is newer and not published yet)" instead of a generic "You are on the latest version"
-
-[1.1.1] - 2026-12-29
-- Fixed "Check for Updates" still using the old GitHub username; updated the repository URL to Allezs/OneClick-App-Switch
-
-[1.1.0] - 2026-12-28
-- Added crash-loop protection to auto-restart: if an app auto-restarts 3 times within 60 seconds and still keeps exiting, auto-restart is paused with a notification and resumes after the app is started manually
-- Finished the rename cleanup: config folder, font cache, and startup entry are now migrated to OneClick App Switch; on first launch old config is migrated automatically and the old startup entry is removed
-- About window height now adapts to its content, reducing empty space at the bottom; added a "Changelog" button next to "Got it" that shows the 3 most recent updates
-- Added a search box and running-status filter (All / Running / Not running) to the main window, with Ctrl+F to focus search and Esc to clear
-- Added "Check for Updates" to Settings to query the latest GitHub Releases version and open the release page for download
-- Improved run log management: single log files over 1 MB rotate automatically with the latest 3 kept; added "Clear Run Log" and "Open Config Folder"
-- Updated README with the new config folder path and version number
-
-[1.0.1] - 2026-12-28
-- Changed the English app name to "OneClick App Switch" and updated the English UI, window titles, tray tooltip, diagnostics report, and About window; fixed truncated feature names/subtitles and clipped content in the English About window
-- The Chinese UI continues to show "应用一键开关"
-- Renamed the project folder and executable to OneClick App Switch
-- About window now reads its version number from Cargo.toml (v1.0.1); executable file properties now use the same version and name
-
-[1.0.0] - 2026-12-28
+==================== English ====================
 - Added an "About" button and a standalone About window with Chinese/English UI, scrollable content, and live updates when skin, theme color, or transparency change
 - Replaced the app icon with a sky-blue flat design (three app icons + toggle switch), updated across the main window, executable, and tray icon
 - Added the "Confirm Force Close" setting; automatic closes (Game Mode, scheduled tasks, command line, etc.) never show a confirmation prompt
@@ -87,5 +91,3 @@ OneClick App Switch Changelog
 - Embedded Resource Han Rounded CN fonts and improved the English UI
 - Strengthened close logic to recursively terminate process trees and reduce leftover processes
 - Added built-in debug mode, feature self-tests, scheduled/triggered tasks, workspaces, and Game Mode
-
-[End of file.]
