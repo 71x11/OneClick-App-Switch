@@ -21,6 +21,13 @@ struct ChangeEntry {
     changes: Vec<String>,
 }
 
+fn changelog_section() -> &'static str {
+    let raw = include_str!("../更新日志.txt");
+    let marker = "==================== 英文版更新日志 / English Changelog ====================";
+    let (zh, en) = raw.split_once(marker).unwrap_or((raw, raw));
+    if crate::l10n::is_english() { en } else { zh }
+}
+
 fn parse_changelog(text: &str) -> Vec<ChangeEntry> {
     let mut entries: Vec<ChangeEntry> = Vec::new();
     for raw in text.lines() {
@@ -154,7 +161,7 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         logo_bmp,
         show_history: false,
         fitted_for: None,
-        history: parse_changelog(if crate::l10n::is_english() { include_str!("../更新日志_EN.txt") } else { include_str!("../更新日志.txt") }),
+        history: parse_changelog(changelog_section()),
         pending_resize: None,
     };
     STATE.with(|s| *s.borrow_mut() = Some(st));
