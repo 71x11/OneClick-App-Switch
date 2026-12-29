@@ -1,5 +1,53 @@
 应用一键开关 更新日志
 
+[1.4.0] - 2026-12-29
+- 更新下载完成后新增“确认安装更新”：点击后自动退出当前程序，由临时更新助手将新版程序替换到当前安装路径并自动重新启动
+- 安装成功后自动清理下载目录中的安装包副本与临时更新助手；安装失败时弹出提示并重新打开程序
+- 更新弹窗同步调整说明文字与中英文文案，README 同步更新版本号与功能说明
+
+==================== English ====================
+- Added "Confirm Update" after the download completes: clicking it exits the current app, and a temporary update helper replaces the program at the current install path and restarts the new version automatically
+- After a successful install, the downloaded package copy and temporary update helper are cleaned up; if installation fails, an error message appears and the app is reopened
+- Updated the update window description and Chinese/English wording, and updated the README version and feature description
+
+[1.3.0] - 2026-12-29
+- 新增每日自动检查更新：每天首次打开主界面后自动在后台检查一次 GitHub 最新版本，按本地日期记录并跨重启去重；发现新版本时直接弹出更新窗口，可立即下载最新版
+- 设置页“检查更新”说明同步更新，补充每天首次打开自动检查的提示
+- README 同步补充每日自动检查更新说明、update_check.txt 数据文件说明与版本号
+
+==================== English ====================
+- Added daily automatic update check: on the first launch of the main window each day, the app checks GitHub for the latest version in the background and records the date across restarts; when a newer version is found, the update window opens automatically so you can download it right away
+- Updated the "Check for Updates" description in Settings to mention the daily automatic check on first launch
+- Updated the README with the daily update check details, the update_check.txt data file, and the version number
+
+[1.2.1] - 2026-12-29
+- 修复从后台或系统托盘重新打开主窗口时界面空白/透明的问题：窗口重新显示时重新提交 DirectComposition 合成并刷新布局，无需再退出托盘重开软件
+- 为设置、软件介绍、游戏管理、任务管理、调试、对话框与更新弹窗补充显示时重新提交合成，避免隐藏后恢复出现同类空白
+
+==================== English ====================
+- Fixed blank/transparent main window when reopening from background or the system tray: DirectComposition is re-committed and the layout refreshed whenever the window is shown again, so there is no need to quit the tray app to recover
+- Added the same re-commit on show to Settings, About, Game Manager, Tasks, Debug, Dialogs, and the Update popup to prevent the same blank-window issue after hide/restore
+
+[1.2.0] - 2026-12-29
+- 新增“检查更新”弹窗：检测到新版本后自动弹出独立更新窗口，点击“下载最新版”即可直接下载安装包，并实时显示下载进度、已下载大小与百分比
+- 支持在更新窗口中取消下载、重试下载、打开 GitHub 下载页面；下载完成后可直接打开所在文件夹，并提示先退出当前版本再运行新版
+- 更新弹窗适配中英文界面、主题色与皮肤切换，自动创建“下载”文件夹并避免覆盖已有同名文件
+- README 同步补充检查更新功能说明与版本号
+
+==================== English ====================
+- Added an update popup: when "Check for Updates" finds a new version, a dedicated update window opens automatically; click "Download Latest" to download the package directly with live progress, downloaded size, and percentage
+- Supports cancelling and retrying the download and opening the GitHub release page from the update window; when finished, you can open the folder and are reminded to exit the current version before running the new one
+- The update window adapts to Chinese/English UI, theme colors, and skin changes, creates the Downloads folder automatically, and avoids overwriting existing files with the same name
+- Updated the README with the update-check feature description and version number
+
+[1.1.6] - 2026-12-29
+- 修正软件介绍、自检项与 README 中遗留的“工作集 / 场景”旧称，统一改为“分组 / 分组模式”；同步修正英文模式下的 Workspace/workspaces 译文及 Hidden Launch 名称不一致问题
+- README 版本号同步更新
+
+==================== English ====================
+- Fixed leftover "workspace / scene" wording in the About window, self-check item, and README, unifying it as "group / Group Mode"; also fixed inconsistent English wording (Workspace/workspaces and Hidden Launch)
+- Updated the README version number
+
 [1.1.5] - 2026-12-29
 - 调整更新日志排版：中英文日志按版本成对排列，每个版本中文记录在上、分隔号隔开、英文记录在下；软件介绍窗口的“更新记录”按当前语言只读取对应部分
 - README 版本号同步更新
@@ -79,7 +127,7 @@
 - 改用静态链接 CRT，避免干净系统或 Windows 沙盒缺少 VCRUNTIME140.dll
 - 内嵌 Resource Han Rounded CN 圆体字体并完善英文界面
 - 增强关闭逻辑：递归结束进程树，减少进程残留
-- 内置调试模式、功能自检、定时/触发任务、工作集与游戏模式等能力
+- 内置调试模式、功能自检、定时/触发任务、分组模式与游戏模式等能力
 
 ==================== English ====================
 - Added an "About" button and a standalone About window with Chinese/English UI, scrollable content, and live updates when skin, theme color, or transparency change
@@ -90,4 +138,4 @@
 - Switched to statically linked CRT to avoid missing VCRUNTIME140.dll on clean systems or Windows Sandbox
 - Embedded Resource Han Rounded CN fonts and improved the English UI
 - Strengthened close logic to recursively terminate process trees and reduce leftover processes
-- Added built-in debug mode, feature self-tests, scheduled/triggered tasks, workspaces, and Game Mode
+- Added built-in debug mode, feature self-tests, scheduled/triggered tasks, Group Mode, and Game Mode

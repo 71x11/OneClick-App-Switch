@@ -555,6 +555,16 @@ impl Gfx {
         }
     }
 
+    /// 窗口从托盘隐藏后重新显示时，重新把交换链接回 DirectComposition 并提交，
+    /// 避免隐藏再显示后窗口内容丢失（整窗空白/透明）。
+    pub fn recommit_composition(&mut self) {
+        unsafe {
+            let _ = self._dcomp_visual.SetContent(&self.swap);
+            let _ = self._dcomp_target.SetRoot(&self._dcomp_visual);
+            let _ = self._dcomp.Commit();
+        }
+    }
+
     // ---- 变换 ----
 
     /// 内容入场效果：围绕锚点从略微缩小放大到原尺寸并淡入；背景不参与缩放/淡入。

@@ -44,6 +44,7 @@ const JOB_START: u32 = 2;
 const JOB_CLOSE: u32 = 3;
 const JOB_GAME_CLOSE: u32 = 4;
 const JOB_GAME_OPEN: u32 = 5;
+const JOB_DAILY_UPDATE: u32 = 6;
 
 const TILE_COLORS: [Color; 8] = [
     Color { r: 0.231, g: 0.510, b: 0.965, a: 1.0 }, // #3B82F6
@@ -126,6 +127,10 @@ pub struct MainState {
     toast_out_at: u64,
     /// 待弹出的启动失败对话框（在释放 STATE 借用后由窗口过程显示）
     pending_error_dialog: Option<(String, String)>,
+    /// 每日自动检查更新是否已在本进程内检查过（跨进程通过配置目录 update_check.txt 按日期去重）
+    daily_update_check_started: bool,
+    /// 每日自动检查发现的新版本，在释放 STATE 借用后弹出更新窗口
+    pending_auto_update: Option<crate::update::UpdateInfo>,
     // 异步
     refresh_inflight: bool,
     refresh_pending: bool,
@@ -151,7 +156,7 @@ pub struct MainState {
     drag_start_y: f32,
     drag_moved: bool,
     drag_ws_target: Option<usize>,
-    // 分组/场景标签拖动排序
+    // 分组标签拖动排序
     ws_drag_idx: Option<usize>,
     ws_drag_origin_x: f32,
     ws_drag_moved: bool,
@@ -225,6 +230,15 @@ pub fn hwnd() -> HWND {
     STATE.with(|s| s.borrow().as_ref().map(|st| st.hwnd).unwrap_or(HWND(std::ptr::null_mut())))
 }
 
+/// 当前本地日期，格式 YYYY-MM-DD，用于每日自动检查更新的去重记录
+fn local_date_key() -> String {
+    let mut st = w32::SYSTEMTIME::default();
+    unsafe {
+        w32::GetLocalTime(&mut st);
+    }
+    format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+}
+
 impl MainState {
     fn new(hwnd: HWND) -> Result<MainState, String> {
         let mut cfg: AppConfig = config::load_config();
@@ -277,6 +291,8 @@ impl MainState {
             game_closed_entries: Vec::new(),
             restore_format: String::new(),
             pending_game_restore: None,
+            daily_update_check_started: false,
+            pending_auto_update: None,
             t0: ui::now_ms(),
             entrance_anchor,
             drag_item: None,
@@ -1486,6 +1502,8 @@ impl MainState {
             }
             w32::SetForegroundWindow(self.hwnd);
         }
+        self.ui.gfx.recommit_composition();
+        self.ui.on_resize();
         if self.trim_timer_on {
             unsafe {
                 w32::KillTimer(self.hwnd, TIMER_TRIM);
@@ -1493,7 +1511,52 @@ impl MainState {
             self.trim_timer_on = false;
         }
         self.update_polling_state();
+        self.maybe_check_daily_update();
         shell::invalidate(self.hwnd);
+    }
+
+    /// 每天第一次打开主界面时检查一次更新：按本地日期记录在配置目录 update_check.txt 中
+    fn maybe_check_daily_update(&mut self) {
+        if self.daily_update_check_started {
+            return;
+        }
+        self.daily_update_check_started = true;
+        let today = local_date_key();
+        let dir = crate::config::config_directory();
+        let marker = dir.join("update_check.txt");
+        if let Ok(saved) = std::fs::read_to_string(&marker) {
+            if saved.trim() == today {
+                return;
+            }
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&marker, &today);
+        crate::diag::log("每日自动检查更新：开始检查 GitHub 最新版本");
+        shell::spawn_job(self.hwnd, JOB_DAILY_UPDATE, || Box::new(crate::update::check_latest()));
+    }
+
+    fn on_daily_update_done(&mut self) {
+        if let Some(res) = shell::take_job::<Result<crate::update::UpdateInfo, String>>(self.hwnd, JOB_DAILY_UPDATE) {
+            match *res {
+                Ok(info) => {
+                    let cur = crate::update::current_version().to_string();
+                    if crate::update::is_newer(&info.version, &cur) {
+                        crate::diag::log(&format!("每日自动检查更新：发现新版本 v{}（当前 v{}）", info.version, cur));
+                        self.pending_auto_update = Some(info);
+                    } else if crate::update::is_newer(&cur, &info.version) {
+                        crate::diag::log(&format!(
+                            "每日自动检查更新：GitHub 最新为 v{}，当前本地 v{}（本地版本更新，尚未发布）",
+                            info.version, cur
+                        ));
+                    } else {
+                        crate::diag::log(&format!("每日自动检查更新：已是最新版本（当前 v{}）", cur));
+                    }
+                }
+                Err(e) => {
+                    crate::diag::log(&format!("每日自动检查更新失败：{}", e));
+                }
+            }
+        }
     }
 
     fn hide_to_tray(&mut self) {
@@ -2191,7 +2254,7 @@ impl MainState {
                     let tip = if filtering {
                         t("清空搜索或筛选后可按住拖动调整顺序")
                     } else if self.settings.workspace_mode {
-                        t("按住拖动调整顺序；拖到上方的分组/场景标签即可移动过去")
+                        t("按住拖动调整顺序；拖到上方的分组标签即可移动过去")
                     } else {
                         t("按住拖动调整顺序")
                     };
@@ -2507,7 +2570,7 @@ impl MainState {
         if !was_active || !commit {
             return;
         }
-        // 拖到另一个分组/场景标签上：把应用移动到目标分组
+        // 拖到另一个分组标签上：把应用移动到目标分组
         if let Some(t) = drop_ws {
             if t < self.workspaces.len() && Some(t) != self.active_ws {
                 if let Some(idx) = drag_idx {
@@ -2652,7 +2715,7 @@ pub fn settings_clone() -> AppSettings {
     STATE.with(|s| s.borrow().as_ref().map(|st| st.settings.clone()).unwrap_or_else(|| AppSettings::default()))
 }
 
-/// 当前所有分组（场景）名称，供任务管理页面选择作用范围
+/// 当前所有分组名称，供任务管理页面选择作用范围
 pub fn workspace_names() -> Vec<String> {
     STATE.with(|s| {
         s.borrow()
@@ -2694,6 +2757,11 @@ pub fn run_task_now(action: tasks::TaskAction, group: &Option<String>) -> Result
 
 pub fn is_running() -> bool {
     STATE.with(|s| s.borrow().as_ref().map(|st| !st.exiting).unwrap_or(false))
+}
+
+/// 安装更新时请求主程序立即退出（不走“关闭到托盘”逻辑，便于更新助手替换 exe）
+pub fn exit_for_update() {
+    with_state(|st| st.exit_application());
 }
 
 /// 开启 / 关闭调试模式（仅在设置中控制调试面板入口；模拟默认都是安全的干跑）
@@ -3103,14 +3171,14 @@ pub fn debug_self_test() -> Vec<DebugCheck> {
             },
         ));
 
-        // 5. 分组 / 场景状态
+        // 5. 分组状态
         let ws_ok = if st.settings.workspace_mode && !st.workspaces.is_empty() {
             st.active_ws.map_or(false, |i| i < st.workspaces.len())
         } else {
             true
         };
         out.push((
-            t("分组与当前场景").to_string(),
+            t("分组与当前分组").to_string(),
             ws_ok,
             if ws_ok {
                 tf("共 {0} 个分组，当前分组索引有效", &[st.workspaces.len().to_string()])
@@ -3858,6 +3926,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             shell::invalidate(hwnd);
             LRESULT(0)
         }
+        w32::WM_SHOWWINDOW => {
+            if wp.0 != 0 {
+                with_state(|st| {
+                    st.ui.gfx.recommit_composition();
+                    st.ui.on_resize();
+                    shell::invalidate(hwnd);
+                });
+            }
+            LRESULT(0)
+        }
         w32::WM_DISPLAYCHANGE => {
             // 显示器分辨率或数量变化：把窗口拉回可见工作区并重新应用圆角
             shell::ensure_window_visible(hwnd);
@@ -3991,6 +4069,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     JOB_CLOSE => st.on_close_done(),
                     JOB_GAME_CLOSE => st.on_game_close_done(),
                     JOB_GAME_OPEN => st.on_game_open_done(),
+                    JOB_DAILY_UPDATE => st.on_daily_update_done(),
                     _ => {}
                 }
                 shell::invalidate(hwnd);
@@ -4001,6 +4080,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let wc = util::to_wide(&title);
                 unsafe {
                     w32::MessageBoxW(hwnd, windows::core::PCWSTR(wt.as_ptr()), windows::core::PCWSTR(wc.as_ptr()), w32::MB_OK | w32::MB_ICONERROR | w32::MB_TOPMOST);
+                }
+            }
+            // 每日自动检查发现新版本：在释放 STATE 借用后再打开更新窗口（窗口内部会读取设置）
+            if let Some(info) = with_state(|st| st.pending_auto_update.take()).flatten() {
+                if let Err(e) = crate::updatewin::open(hwnd, info) {
+                    crate::diag::log(&format!("打开更新窗口失败：{}", e));
                 }
             }
             LRESULT(0)

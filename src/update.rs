@@ -1,6 +1,7 @@
 // 检查 GitHub Releases 最新版本（使用系统自带 WinHTTP，不引入额外依赖）
-use crate::l10n::t;
+use crate::l10n::{t, tf};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 
 const REPO_API_LATEST: &str = "https://api.github.com/repos/Allezs/OneClick-App-Switch/releases/latest";
 const RELEASES_PAGE: &str = "https://github.com/Allezs/OneClick-App-Switch/releases";
@@ -43,6 +44,7 @@ extern "system" {
     ) -> i32;
     fn WinHttpQueryDataAvailable(request: HINTERNET, available: *mut u32) -> i32;
     fn WinHttpReadData(request: HINTERNET, buffer: *mut c_void, to_read: u32, read: *mut u32) -> i32;
+    fn WinHttpSetOption(handle: HINTERNET, option: u32, buffer: *const c_void, buffer_len: u32) -> i32;
     fn WinHttpCloseHandle(handle: HINTERNET) -> i32;
 }
 
@@ -69,6 +71,12 @@ pub fn current_version() -> &'static str {
 pub struct UpdateInfo {
     pub version: String,
     pub url: String,
+    /// 发布附件中首选安装包（.exe）的直接下载地址
+    pub download_url: Option<String>,
+    /// 附件文件名
+    pub asset_name: Option<String>,
+    /// 附件大小（字节）
+    pub asset_size: Option<u64>,
 }
 
 fn json_string_field(body: &str, key: &str) -> Option<String> {
@@ -123,6 +131,99 @@ fn json_string_field(body: &str, key: &str) -> Option<String> {
 
 fn normalize_version(v: &str) -> String {
     v.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+/// 解析 GitHub Release 的 assets 数组：提取每个附件的 name、browser_download_url 与 size
+fn parse_assets(body: &str) -> Vec<(String, String, Option<u64>)> {
+    let mut out: Vec<(String, String, Option<u64>)> = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = body[search..].find("\"browser_download_url\"") {
+        let abs = search + rel;
+        let after_key = abs + "\"browser_download_url\"".len();
+        let Some(colon_rel) = body[after_key..].find(':') else { break };
+        let value_start = after_key + colon_rel + 1;
+        let Some(url) = json_string_value_at(body, value_start) else {
+            search = after_key;
+            continue;
+        };
+        if url.trim().is_empty() {
+            search = after_key;
+            continue;
+        }
+        // 在当前附件对象范围内向前查找 name / size（避免误取到前一个附件）
+        let obj_start = body[..abs].rfind("\"name\"").unwrap_or(0);
+        let name = json_string_field(&body[obj_start..abs], "name").unwrap_or_default();
+        let size = json_number_field(&body[obj_start..abs], "size");
+        out.push((name, url, size));
+        search = abs + "\"browser_download_url\"".len();
+    }
+    out
+}
+
+fn json_string_value_at(body: &str, mut pos: usize) -> Option<String> {
+    let bytes = body.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'"' {
+        return None;
+    }
+    pos += 1;
+    let mut out = String::new();
+    let mut chars = body[pos..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    match esc {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '/' => out.push('/'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'u' => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                }
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_number_field(body: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{}\"", key);
+    let start = body.find(&needle)? + needle.len();
+    let bytes = body.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b':' {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let num_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == num_start {
+        return None;
+    }
+    body[num_start..pos].parse::<u64>().ok()
 }
 
 /// 判断 latest 是否比 current 新（按数字段比较，忽略前缀 v）
@@ -237,10 +338,371 @@ pub fn check_latest() -> Result<UpdateInfo, String> {
     if tag.trim().is_empty() {
         return Err(t("未能解析最新版本信息"));
     }
+    let assets = parse_assets(&body);
+    // 优先选择 .exe 安装包；否则退回到第一个可下载附件
+    let chosen = assets
+        .iter()
+        .find(|(name, u, _)| name.to_ascii_lowercase().ends_with(".exe") && !u.trim().is_empty())
+        .or_else(|| assets.iter().find(|(_, u, _)| !u.trim().is_empty()));
+    let (download_url, asset_name, asset_size) = match chosen {
+        Some((name, dl, size)) => (
+            Some(dl.clone()),
+            if name.trim().is_empty() { None } else { Some(name.clone()) },
+            *size,
+        ),
+        None => (None, None, None),
+    };
     let latest = normalize_version(&tag);
-    Ok(UpdateInfo { version: latest, url })
+    Ok(UpdateInfo { version: latest, url, download_url, asset_name, asset_size })
 }
 
 pub fn releases_page() -> &'static str {
     RELEASES_PAGE
+}
+
+/// 校验下载好的新版程序并启动独立的更新助手进程：
+/// 助手会在当前进程退出后把新版程序替换到当前 exe 路径并重新启动。
+pub fn start_install(downloaded: &Path) -> Result<(), String> {
+    if !downloaded.is_file() {
+        return Err(t("下载的更新文件不存在，请重新下载").to_string());
+    }
+    let data = std::fs::read(downloaded).map_err(|e| format!("{}{}", t("无法读取更新文件："), e))?;
+    if data.len() < 1024 || &data[..2] != b"MZ" {
+        return Err(t("更新文件无效，请重新下载").to_string());
+    }
+    let current = std::env::current_exe().map_err(|e| format!("{}{}", t("无法确定当前程序位置："), e))?;
+    let cur_cmp = current.to_string_lossy().replace('/', "\\").to_lowercase();
+    let dl_cmp = downloaded.to_string_lossy().replace('/', "\\").to_lowercase();
+    if cur_cmp == dl_cmp {
+        return Err(t("下载的更新文件与当前程序路径相同，无法替换").to_string());
+    }
+    let helper = std::env::temp_dir().join(format!("OneClickAppSwitchUpdater_{}.exe", std::process::id()));
+    if helper.exists() {
+        let _ = std::fs::remove_file(&helper);
+    }
+    let cur_bytes = std::fs::read(&current).map_err(|e| format!("{}{}", t("无法读取当前程序："), e))?;
+    std::fs::write(&helper, &cur_bytes).map_err(|e| format!("{}{}", t("无法创建临时更新文件："), e))?;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let spawned = std::process::Command::new(&helper)
+        .arg("--apply-update")
+        .arg(current.as_os_str())
+        .arg(downloaded.as_os_str())
+        .arg(std::process::id().to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    match spawned {
+        Ok(_) => {
+            crate::diag::log(&format!("自动安装更新：已启动更新助手，准备替换 {}", current.display()));
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&helper);
+            Err(format!("{}{}", t("无法启动更新助手："), e))
+        }
+    }
+}
+
+/// 更新助手入口（通过 --apply-update 由新启动的临时副本调用）：
+/// 等待旧进程退出 → 替换目标 exe → 删除下载的安装包 → 启动新版程序。
+pub fn run_apply_update(target: &str, downloaded: &str, pid: u32) {
+    let target_path = PathBuf::from(target);
+    let downloaded_path = PathBuf::from(downloaded);
+    if let Err(e) = apply_update_helper(&target_path, &downloaded_path, pid) {
+        let text = tf("自动安装更新失败：\n{0}", &[e]);
+        let cap = t("自动安装更新失败");
+        let wt = crate::util::to_wide(&text);
+        let wc = crate::util::to_wide(&cap);
+        unsafe {
+            crate::w32::MessageBoxW(
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                windows::core::PCWSTR(wt.as_ptr()),
+                windows::core::PCWSTR(wc.as_ptr()),
+                crate::w32::MB_OK | crate::w32::MB_ICONERROR | crate::w32::MB_TOPMOST,
+            );
+        }
+        // 失败时重新打开原程序（若已完成替换则是新版），避免更新失败后程序直接消失
+        if target_path.is_file() {
+            let mut cmd = std::process::Command::new(&target_path);
+            cmd.arg("--show");
+            if let Some(parent) = target_path.parent() {
+                cmd.current_dir(parent);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+    schedule_helper_cleanup();
+}
+
+fn apply_update_helper(target: &Path, downloaded: &Path, pid: u32) -> Result<(), String> {
+    // 1. 等待旧进程退出（最多 15 秒）
+    if pid != 0 {
+        unsafe {
+            let h = crate::w32::OpenProcess(0x0010_0000 /* SYNCHRONIZE */, 0, pid);
+            if !h.0.is_null() {
+                let r = crate::w32::WaitForSingleObject(h, 15000);
+                let _ = crate::w32::CloseHandle(h);
+                if r != 0 {
+                    return Err(t("当前程序未能正常退出，请手动关闭后重试").to_string());
+                }
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if !downloaded.is_file() {
+        return Err(t("下载的更新文件不存在，请重新下载").to_string());
+    }
+    let data = std::fs::read(downloaded).map_err(|e| format!("{}{}", t("无法读取更新文件："), e))?;
+    if data.len() < 1024 || &data[..2] != b"MZ" {
+        return Err(t("更新文件无效，请重新下载").to_string());
+    }
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| t("无法确定当前程序位置").to_string())?;
+    let file_name = target.file_name().and_then(|s| s.to_str()).unwrap_or("OneClick App Switch.exe");
+    let tmp = parent.join(format!("{}.new", file_name));
+    if let Ok(meta) = std::fs::metadata(target) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(target, perms);
+        }
+    }
+    let mut last_err = String::new();
+    let mut replaced = false;
+    for attempt in 0..40 {
+        if let Err(e) = std::fs::write(&tmp, &data) {
+            last_err = e.to_string();
+        } else {
+            match std::fs::rename(&tmp, target) {
+                Ok(()) => {
+                    replaced = true;
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if attempt < 39 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    if !replaced {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}{}", t("替换程序文件失败："), last_err));
+    }
+    let _ = std::fs::remove_file(&tmp);
+    // 清理 Downloads 里的安装包副本（不删除目标程序自身）
+    if downloaded != target {
+        let _ = std::fs::remove_file(downloaded);
+    }
+    // 启动替换后的新版程序
+    let mut cmd = std::process::Command::new(target);
+    if let Some(p) = target.parent() {
+        cmd.current_dir(p);
+    }
+    cmd.spawn().map_err(|e| format!("{}{}", t("更新已安装，但启动新版程序失败："), e))?;
+    Ok(())
+}
+
+fn schedule_helper_cleanup() {
+    let Ok(me) = std::env::current_exe() else { return };
+    let name = me.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !name.starts_with("OneClickAppSwitchUpdater_") {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let line = format!("/C ping -n 4 127.0.0.1 >nul & del /f /q \"{}\"", me.display());
+    let _ = std::process::Command::new("cmd")
+        .raw_arg(&line)
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+fn split_url(url: &str) -> Option<(&str, &str, bool)> {
+    let (rest, secure) = if let Some(r) = url.strip_prefix("https://") {
+        (r, true)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (r, false)
+    } else {
+        return None;
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, path, secure))
+}
+
+/// 下载文件到指定路径（支持 HTTPS / HTTP，自动跟随重定向）。
+/// progress 回调参数为（已下载字节数，总字节数）。
+pub fn download_file(
+    url: &str,
+    dest: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    let Some((host, path, secure)) = split_url(url) else {
+        return Err(t("下载链接无效"));
+    };
+    let agent = wide(&format!("OneClickAppSwitch/{}", current_version()));
+    let session = InetHandle(unsafe { WinHttpOpen(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) });
+    if session.0.is_null() {
+        return Err(t("无法初始化网络连接"));
+    }
+    unsafe {
+        WinHttpSetTimeouts(session.0, 8000, 10000, 10000, 20000);
+    }
+    let w_host = wide(host);
+    let connect = InetHandle(unsafe { WinHttpConnect(session.0, w_host.as_ptr(), if secure { 443 } else { 80 }, 0) });
+    if connect.0.is_null() {
+        return Err(t("无法连接到下载服务器"));
+    }
+    let w_verb = wide("GET");
+    let w_path = wide(path);
+    let flags = if secure { 0x0080_0000 } else { 0 };
+    let request = InetHandle(unsafe { WinHttpOpenRequest(connect.0, w_verb.as_ptr(), w_path.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), flags) });
+    if request.0.is_null() {
+        return Err(t("无法创建网络请求"));
+    }
+    // 允许自动跟随 GitHub Release 的重定向（302 → objects.githubusercontent.com）
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    let policy: u32 = 2; // WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
+    unsafe {
+        WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, &policy as *const u32 as *const c_void, 4);
+    }
+    let headers = format!("User-Agent: OneClickAppSwitch/{}\r\nAccept: */*\r\n", current_version());
+    let w_headers = wide(&headers);
+    let send_ok = unsafe { WinHttpSendRequest(request.0, w_headers.as_ptr(), headers.len() as u32, std::ptr::null_mut(), 0, 0, 0) };
+    if send_ok == 0 {
+        return Err(t("下载请求失败"));
+    }
+    let recv_ok = unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) };
+    if recv_ok == 0 {
+        return Err(t("等待下载服务器响应超时或失败"));
+    }
+    let mut status: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        );
+    }
+    if status != 200 && status != 206 {
+        return Err(format!("{} {}", t("下载失败，服务器返回状态码"), status));
+    }
+    // 优先用响应头 Content-Length 作为总大小
+    let mut total: Option<u64> = None;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    let mut clen: u32 = 0;
+    let mut clen_len = std::mem::size_of::<u32>() as u32;
+    let got_len = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut clen as *mut u32 as *mut c_void,
+            &mut clen_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if got_len != 0 && clen > 0 {
+        total = Some(clen as u64);
+    }
+    let mut file = std::fs::File::create(dest).map_err(|_| t("无法创建下载文件"))?;
+    let mut progress = progress;
+    progress(0, total);
+    let mut downloaded: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(t("下载已取消"));
+        }
+        let mut avail: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) } == 0 {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(t("下载被中断"));
+        }
+        if avail == 0 {
+            break;
+        }
+        let mut buf = vec![0u8; avail.min(64 * 1024) as usize];
+        let mut read: u32 = 0;
+        if unsafe { WinHttpReadData(request.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut read) } == 0 {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(t("下载被中断"));
+        }
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buf[..read as usize]).map_err(|_| t("写入下载文件失败"))?;
+        downloaded += read as u64;
+        progress(downloaded, total);
+    }
+    if let Some(total_bytes) = total {
+        if downloaded < total_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(t("下载被中断"));
+        }
+    }
+    file.flush().map_err(|_| t("写入下载文件失败"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_release_assets_and_sizes() {
+        let body = r#"{
+            "tag_name": "v1.1.5",
+            "html_url": "https://github.com/Allezs/OneClick-App-Switch/releases/tag/v1.1.5",
+            "assets": [
+                {
+                    "url": "https://api.github.com/repos/Allezs/OneClick-App-Switch/releases/assets/1",
+                    "name": "checksums.txt",
+                    "size": 128,
+                    "uploader": { "login": "Allezs", "id": 1, "type": "User" },
+                    "browser_download_url": "https://github.com/Allezs/OneClick-App-Switch/releases/download/v1.1.5/checksums.txt"
+                },
+                {
+                    "url": "https://api.github.com/repos/Allezs/OneClick-App-Switch/releases/assets/2",
+                    "name": "OneClick.App.Switch.exe",
+                    "size": 2737664,
+                    "uploader": { "login": "Allezs", "id": 1, "type": "User" },
+                    "browser_download_url": "https://github.com/Allezs/OneClick-App-Switch/releases/download/v1.1.5/OneClick.App.Switch.exe"
+                }
+            ]
+        }"#;
+        let assets = parse_assets(body);
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].0, "checksums.txt");
+        assert_eq!(assets[0].2, Some(128));
+        assert_eq!(assets[1].0, "OneClick.App.Switch.exe");
+        assert_eq!(assets[1].2, Some(2737664));
+        assert!(assets[1].1.ends_with("OneClick.App.Switch.exe"));
+    }
+
+    #[test]
+    fn compares_versions() {
+        assert!(is_newer("1.2.0", "1.1.6"));
+        assert!(!is_newer("1.1.5", "1.2.0"));
+        assert!(!is_newer("1.2.0", "1.2.0"));
+        assert!(is_newer("v1.10.0", "1.9.9"));
+    }
 }

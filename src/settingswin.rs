@@ -74,6 +74,7 @@ struct SettingsState {
     panel_anim_at: Option<u64>,
     scroll_ready: bool,
     pending_action: Option<PendingAction>,
+    pending_open_update: Option<crate::update::UpdateInfo>,
     update_checking: bool,
     update_status: String,
     /// 0 普通，1 发现新版本，2 检查失败
@@ -124,6 +125,7 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         panel_anim_at: None,
         scroll_ready: false,
         pending_action: None,
+        pending_open_update: None,
         update_checking: false,
         update_status: tf("当前版本 v{0}", &[crate::update::current_version().to_string()]),
         update_status_kind: 0,
@@ -266,7 +268,7 @@ impl SettingsState {
         let h_backup = 14.0 + bh_h + 12.0 + 38.0 + 16.0;
 
         // 检查更新卡片
-        let udesc = t("从 GitHub Releases 检查最新版本；发现新版本时可打开发布页面下载新版程序");
+        let udesc = t("每天首次打开软件时会自动检查一次更新，发现新版本会直接弹出更新窗口；也可以点击下方按钮手动检查并下载最新版");
         let uh_h = self.ui.line_h(15.0, 700) + 6.0 + self.desc_h(&udesc, 12.0, 400, iw);
         let status_for_measure = self.update_status.clone();
         let ust_h = self.desc_h(&status_for_measure, 12.0, 600, iw).max(self.ui.line_h(12.0, 600));
@@ -1318,7 +1320,7 @@ impl SettingsState {
         cy += dy;
         {
             let title_up = t("检查更新");
-            let udesc = t("从 GitHub Releases 检查最新版本；发现新版本时可打开发布页面下载新版程序");
+            let udesc = t("每天首次打开软件时会自动检查一次更新，发现新版本会直接弹出更新窗口；也可以点击下方按钮手动检查并下载最新版");
             let desc_h = self.desc_h(&udesc, 12.0, 400, iw);
             let uh_h = lh15 + 6.0 + desc_h;
             let status_text = self.update_status.clone();
@@ -1394,20 +1396,23 @@ fn prev_opacity() -> f32 {
 }
 
 fn render(hwnd: HWND) {
-    let (close, action) = STATE.with(|s| {
+    let (close, action, popup_update) = STATE.with(|s| {
         let mut b = match s.try_borrow_mut() {
             Ok(b) => b,
-            Err(_) => return (false, None),
+            Err(_) => return (false, None, None),
         };
-        let Some(st) = b.as_mut() else { return (false, None) };
+        let Some(st) = b.as_mut() else { return (false, None, None) };
         st.frame();
-        (st.request_close, st.pending_action.take())
+        (st.request_close, st.pending_action.take(), st.pending_open_update.take())
     });
     if close {
         unsafe {
             w32::DestroyWindow(hwnd);
         }
         return;
+    }
+    if let Some(info) = popup_update {
+        let _ = crate::updatewin::open(hwnd, info);
     }
     if let Some(act) = action {
         run_pending_action(hwnd, act);
@@ -1516,6 +1521,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             shell::invalidate(hwnd);
             LRESULT(0)
         }
+        w32::WM_SHOWWINDOW => {
+            if wp.0 != 0 {
+                with_state(|st| {
+                    st.ui.gfx.recommit_composition();
+                    st.ui.on_resize();
+                    shell::invalidate(hwnd);
+                });
+            }
+            LRESULT(0)
+        }
         w32::WM_DISPLAYCHANGE => {
             shell::ensure_window_visible(hwnd);
             shell::apply_rounded_corners(hwnd);
@@ -1614,6 +1629,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                 if crate::update::is_newer(&info.version, &cur) {
                                     st.update_status = tf("发现新版本 v{0}（当前 v{1}）", &[info.version.clone(), cur]);
                                     st.update_status_kind = 1;
+                                    st.pending_open_update = Some(info.clone());
                                 } else if crate::update::is_newer(&cur, &info.version) {
                                     st.update_status = tf("GitHub 最新为 v{0}，当前本地 v{1}（本地版本更新，尚未发布）", &[info.version.clone(), cur]);
                                     st.update_status_kind = 0;
@@ -1621,7 +1637,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                                     st.update_status = tf("已是最新版本（当前 v{0}）", &[cur]);
                                     st.update_status_kind = 0;
                                 }
-                                st.update_url = info.url;
+                                st.update_url = info.url.clone();
                             }
                             Err(e) => {
                                 st.update_status = format!("{}{}", t("检查失败："), e);

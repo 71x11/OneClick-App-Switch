@@ -817,6 +817,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             shell::invalidate(hwnd);
             LRESULT(0)
         }
+        w32::WM_SHOWWINDOW => {
+            if wp.0 != 0 {
+                with_state(|st| {
+                    st.ui.gfx.recommit_composition();
+                    st.ui.on_resize();
+                    shell::invalidate(hwnd);
+                });
+            }
+            LRESULT(0)
+        }
         w32::WM_DISPLAYCHANGE => {
             shell::ensure_window_visible(hwnd);
             shell::apply_rounded_corners(hwnd);

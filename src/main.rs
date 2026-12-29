@@ -25,6 +25,7 @@ mod tracker;
 mod tray;
 mod ui;
 mod update;
+mod updatewin;
 mod util;
 mod w32;
 
@@ -112,6 +113,16 @@ fn single_instance_check(cmd_args: &[String]) -> bool {
 
 fn real_main() {
     let args: Vec<String> = std::env::args().collect();
+    // 更新助手模式：旧进程退出后替换 exe 并重新启动新版，不初始化界面与单实例
+    if let Some(pos) = args.iter().position(|a| a.eq_ignore_ascii_case("--apply-update")) {
+        if pos + 3 < args.len() {
+            let cfg = config::load_config();
+            l10n::configure(&cfg.settings.language);
+            let pid = args[pos + 3].parse::<u32>().unwrap_or(0);
+            update::run_apply_update(&args[pos + 1], &args[pos + 2], pid);
+        }
+        return;
+    }
     let mut auto_start = false;
     let mut ui_mode = false;
     let mut cmd_args: Vec<String> = Vec::new();
