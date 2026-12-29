@@ -1,5 +1,6 @@
 // 原生 Win32 API 声明（直接链接系统 DLL，签名与 C 头文件一一对应，避免 crate 包装带来的 Result/Param 差异）
 #![allow(non_snake_case, dead_code)]
+#![allow(clippy::upper_case_acronyms)]
 use core::ffi::c_void;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, FILETIME, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -84,7 +85,7 @@ extern "system" {
     pub fn CloseHandle(h: HANDLE) -> i32;
     pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
     pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
-    pub fn TerminateProcess(h: HANDLE, code: u32) -> i32;
+        pub fn TerminateProcess(h: HANDLE, code: u32) -> i32;
     pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: PWSTR, size: *mut u32) -> i32;
     pub fn GetProcessTimes(h: HANDLE, creation: *mut FILETIME, exit: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> i32;
     pub fn GetProcessId(h: HANDLE) -> u32;
@@ -103,6 +104,7 @@ extern "system" {
     pub fn SetEvent(h: HANDLE) -> i32;
     pub fn ResetEvent(h: HANDLE) -> i32;
     pub fn CreateNamedPipeW(name: PCWSTR, openmode: u32, pipemode: u32, max: u32, outbuf: u32, inbuf: u32, timeout: u32, sa: *const c_void) -> HANDLE;
+    pub fn GetNamedPipeClientProcessId(h: HANDLE, pid: *mut u32) -> i32;
     pub fn ConnectNamedPipe(h: HANDLE, ov: *mut c_void) -> i32;
     pub fn DisconnectNamedPipe(h: HANDLE) -> i32;
     pub fn WaitNamedPipeW(name: PCWSTR, timeout: u32) -> i32;
@@ -141,6 +143,8 @@ extern "system" {
     pub fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
     pub fn DefWindowProcW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
     pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+    pub fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
+    pub fn MsgWaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32, ms: u32, wake_mask: u32) -> u32;
     pub fn TranslateMessage(msg: *const MSG) -> i32;
     pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
     pub fn PostQuitMessage(code: i32);
@@ -266,6 +270,7 @@ extern "system" {
 extern "system" {
     pub fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, val: *const c_void, size: u32) -> i32;
     pub fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const windows::Win32::UI::Controls::MARGINS) -> i32;
+    pub fn DwmFlush() -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -295,6 +300,10 @@ pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_PAINT: u32 = 0x000F;
+pub const WM_QUIT: u32 = 0x0012;
+pub const PM_REMOVE: u32 = 0x0001;
+pub const QS_ALLINPUT: u32 = 0x04FF;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_ENDSESSION: u32 = 0x0016;
@@ -314,6 +323,8 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_ENTERSIZEMOVE: u32 = 0x0231;
+pub const WM_EXITSIZEMOVE: u32 = 0x0232;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -375,15 +386,15 @@ pub const DT_NOPREFIX: u32 = 0x00000800;
 pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const CS_DBLCLKS: u32 = 0x0008;
-pub const IDC_ARROW: PCWSTR = PCWSTR(32512 as usize as *const u16);
-pub const IDC_CROSS: PCWSTR = PCWSTR(32515 as usize as *const u16);
-pub const IDC_HAND: PCWSTR = PCWSTR(32649 as usize as *const u16);
-pub const IDC_IBEAM: PCWSTR = PCWSTR(32513 as usize as *const u16);
-pub const IDC_SIZEALL: PCWSTR = PCWSTR(32646 as usize as *const u16);
-pub const IDC_SIZEWE: PCWSTR = PCWSTR(32644 as usize as *const u16);
-pub const IDC_SIZENS: PCWSTR = PCWSTR(32645 as usize as *const u16);
-pub const IDC_SIZENWSE: PCWSTR = PCWSTR(32642 as usize as *const u16);
-pub const IDC_SIZENESW: PCWSTR = PCWSTR(32643 as usize as *const u16);
+pub const IDC_ARROW: PCWSTR = PCWSTR(32512_usize as *const u16);
+pub const IDC_CROSS: PCWSTR = PCWSTR(32515_usize as *const u16);
+pub const IDC_HAND: PCWSTR = PCWSTR(32649_usize as *const u16);
+pub const IDC_IBEAM: PCWSTR = PCWSTR(32513_usize as *const u16);
+pub const IDC_SIZEALL: PCWSTR = PCWSTR(32646_usize as *const u16);
+pub const IDC_SIZEWE: PCWSTR = PCWSTR(32644_usize as *const u16);
+pub const IDC_SIZENS: PCWSTR = PCWSTR(32645_usize as *const u16);
+pub const IDC_SIZENWSE: PCWSTR = PCWSTR(32642_usize as *const u16);
+pub const IDC_SIZENESW: PCWSTR = PCWSTR(32643_usize as *const u16);
 pub const HTCLIENT: isize = 1;
 pub const HTCAPTION: isize = 2;
 pub const HTLEFT: isize = 10;

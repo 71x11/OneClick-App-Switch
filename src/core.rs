@@ -220,7 +220,7 @@ fn entry_target_paths(entry: &AppEntry) -> Vec<String> {
     for suf in ["_launcher", "-launcher", ".launcher", " launcher", "launcher", "_start", "-start"] {
         if low.ends_with(suf) && stem.len() > suf.len() {
             let cut = stem.len() - suf.len();
-            let pre = stem[..cut].trim_end_matches(|c| c == '_' || c == '-' || c == '.' || c == ' ');
+            let pre = stem[..cut].trim_end_matches(['_', '-', '.', ' ']);
             if !pre.is_empty() {
                 prefix = Some(pre.to_string());
                 break;
@@ -326,11 +326,10 @@ pub fn entries_running(entries: &[AppEntry]) -> Vec<bool> {
         let family = family_in_snapshot(&snap, tracked);
         if !family.is_empty() {
             result[i] = true;
-            // 运行期间持续把新出现的孙进程记入轨迹，防止中间父进程退出后丢失
-            for pid in family {
-                if !tracked.contains(&pid) {
-                    tracker::record_pid(&key, pid);
-                }
+            // 运行期间持续把新出现的孙进程记入轨迹，防止中间父进程退出后丢失（批量写入，避免反复读盘）
+            let new_pids: Vec<u32> = family.into_iter().filter(|pid| !tracked.contains(pid)).collect();
+            if !new_pids.is_empty() {
+                tracker::record_pids(&key, &new_pids);
             }
         }
     }
@@ -450,9 +449,8 @@ pub fn find_process_pids(entry: &AppEntry) -> Vec<u32> {
                 if !out.contains(&p.pid) { out.push(p.pid); }
             }
             ImagePath::Path(path) => {
-                if paths.iter().any(|expected| paths_equal(&path, expected)) {
-                    if !out.contains(&p.pid) { out.push(p.pid); }
-                }
+                if paths.iter().any(|expected| paths_equal(&path, expected))
+                    && !out.contains(&p.pid) { out.push(p.pid); }
             }
         }
     }
@@ -556,12 +554,11 @@ pub fn post_close_to_tray_windows(pid: u32, closed: &mut HashSet<isize>) -> i32 
     for h in collect_windows_of_pid(pid) {
         unsafe {
             let key = h.0 as isize;
-            if w32::IsWindowVisible(h) != 0 && !closed.contains(&key) {
-                if w32::PostMessageW(h, w32::WM_CLOSE, WPARAM(0), LPARAM(0)) != 0 {
+            if w32::IsWindowVisible(h) != 0 && !closed.contains(&key)
+                && w32::PostMessageW(h, w32::WM_CLOSE, WPARAM(0), LPARAM(0)) != 0 {
                     closed.insert(key);
                     posted += 1;
                 }
-            }
         }
     }
     posted
@@ -588,11 +585,10 @@ fn window_is_foreground_candidate(h: HWND, allow_hidden: bool) -> bool {
             return false;
         }
         let visible = w32::IsWindowVisible(h) != 0;
-        if !visible {
-            if !allow_hidden || w32::GetWindowTextLengthW(h) == 0 {
+        if !visible
+            && (!allow_hidden || w32::GetWindowTextLengthW(h) == 0) {
                 return false;
             }
-        }
         let mut rc = windows::Win32::Foundation::RECT::default();
         if w32::GetWindowRect(h, &mut rc) == 0 {
             return false;
@@ -1036,12 +1032,10 @@ fn launch_via_explorer(entry: &AppEntry, silent: bool) -> Result<(), String> {
     let target = if use_existing {
         entry.shortcut_path.clone()
     } else if silent || !entry.arguments.is_empty() {
-        match create_temporary_shortcut(entry, silent) {
-            Ok(p) => {
-                temp_shortcut = Some(p.clone());
-                p
-            }
-            Err(e) => return Err(e),
+        {
+            let p = create_temporary_shortcut(entry, silent)?;
+            temp_shortcut = Some(p.clone());
+            p
         }
     } else {
         entry.executable_path.clone()
@@ -1229,7 +1223,7 @@ fn close_rescan_group(g: &mut CloseGroup) {
             probe.push(h.pid);
         }
     }
-    let mut add_pid = |pid: u32, handles: &mut Vec<ProcHandle>, had: &mut bool| {
+    let add_pid = |pid: u32, handles: &mut Vec<ProcHandle>, had: &mut bool| {
         if let Some(pos) = handles.iter().position(|h| h.pid == pid) {
             if handles[pos].alive() {
                 return;
@@ -1270,11 +1264,10 @@ pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_clos
     let mut any_asked = false;
     for g in &groups {
         for h in &g.handles {
-            if h.alive() && asked_pids.insert(h.pid) {
-                if post_close_all_windows(h.pid) {
+            if h.alive() && asked_pids.insert(h.pid)
+                && post_close_all_windows(h.pid) {
                     any_asked = true;
                 }
-            }
         }
     }
 
@@ -1320,15 +1313,25 @@ pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_clos
                 continue;
             }
             let title = t("强制关闭确认");
-            let body = tf(
-                "“{0}”没有在等待时间内正常退出，可能有未保存的内容或正在等待程序内的确认。\n\n仍要强制结束它吗？\n选择“否”将保留该应用继续运行。",
-                &[g.entry.name.clone()],
+            let body_ui = tf(
+                "“{0}”没有在等待时间内正常退出，可能有未保存的内容或正在等待程序内的确认。\n\n要强制结束它吗？选择“保留应用”会让它继续运行。",
+                std::slice::from_ref(&g.entry.name),
             );
-            let w_title = wide(&title);
-            let w_body = wide(&body);
-            let flags = 0x0004 | 0x0030 | 0x00010000 | 0x00040000; // MB_YESNO | ICONWARNING | SETFOREGROUND | TOPMOST
-            let r = unsafe { w32::MessageBoxW(null_hwnd(), PCWSTR(w_body.as_ptr()), PCWSTR(w_title.as_ptr()), flags) };
-            if r != 6 {
+            let r = match crate::dialog::ask_force_close_from_thread(&title, &body_ui) {
+                Some(r) => r,
+                None => {
+                    // 独立的管理员工作进程没有主窗口，回退系统原生确认框
+                    let body = tf(
+                        "“{0}”没有在等待时间内正常退出，可能有未保存的内容或正在等待程序内的确认。\n\n仍要强制结束它吗？\n选择“否”将保留该应用继续运行。",
+                        std::slice::from_ref(&g.entry.name),
+                    );
+                    let w_title = wide(&title);
+                    let w_body = wide(&body);
+                    let flags = 0x0004 | 0x0030 | 0x00010000 | 0x00040000; // MB_YESNO | ICONWARNING | SETFOREGROUND | TOPMOST
+                    unsafe { w32::MessageBoxW(null_hwnd(), PCWSTR(w_body.as_ptr()), PCWSTR(w_title.as_ptr()), flags) }
+                }
+            };
+            if r != w32::IDYES {
                 g.cancelled = true;
             }
         }
@@ -1401,11 +1404,10 @@ pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_clos
         }
         close_rescan_group(g);
         for h in &g.handles {
-            if h.alive() && h.can_kill {
-                if h.kill().is_ok() {
+            if h.alive() && h.can_kill
+                && h.kill().is_ok() {
                     extra_killed = true;
                 }
-            }
         }
     }
     if extra_killed {
@@ -1653,7 +1655,7 @@ fn query_run_value_named(value_name: &str) -> Option<String> {
         if err != 0 {
             return None;
         }
-        let units: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         Some(from_wide(&units))
     }
 }
@@ -1865,7 +1867,7 @@ pub fn try_create_entry(file_path: &str, existing: &[AppEntry]) -> Result<AppEnt
     }
     for e in existing {
         if paths_equal(&e.executable_path, &exe_path) {
-            return Err(tf("“{0}”已经在列表中", &[e.name.clone()]));
+            return Err(tf("“{0}”已经在列表中", std::slice::from_ref(&e.name)));
         }
     }
     Ok(AppEntry {
@@ -1903,7 +1905,7 @@ pub fn load_executable_hicon_sized(exe_path: &str, size: i32) -> Option<HICON> {
             0,
             &mut sfi,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            0x100 | 0x0, // SHGFI_ICON | SHGFI_LARGEICON
+            0x100, // SHGFI_ICON | SHGFI_LARGEICON
         );
         if r != 0 && !sfi.hIcon.0.is_null() {
             return Some(sfi.hIcon);
@@ -2073,10 +2075,7 @@ pub fn is_likely_game_program(exe_path: &str, display_name: &str) -> bool {
             return true;
         }
     }
-    if description.contains("game") || description.contains("游戏") || product_name.contains("game") || product_name.contains("游戏") {
-        return true;
-    }
-    false
+    description.contains("game") || description.contains("游戏") || product_name.contains("game") || product_name.contains("游戏")
 }
 
 #[derive(Clone)]
@@ -2086,6 +2085,7 @@ pub struct ScanCandidate {
     pub executable_path: String,
 }
 
+#[derive(Default)]
 pub struct ScanResult {
     pub candidates: Vec<ScanCandidate>,
     pub skipped_count: i32,
@@ -2094,11 +2094,6 @@ pub struct ScanResult {
     pub error: Option<String>,
 }
 
-impl Default for ScanResult {
-    fn default() -> Self {
-        ScanResult { candidates: Vec::new(), skipped_count: 0, filtered_out_count: 0, omitted_count: 0, error: None }
-    }
-}
 
 pub fn scan_programs_in_directory(directory: &str) -> ScanResult {
     let mut result = ScanResult::default();

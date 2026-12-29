@@ -22,6 +22,7 @@ const TIMER_STATUS: usize = 2;
 const EDIT_TIME_ID: u64 = 101;
 const EDIT_MIN_ID: u64 = 102;
 const EDIT_PROC_ID: u64 = 103;
+const JOB_PROCS: u32 = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FormKind {
@@ -73,12 +74,14 @@ struct TasksState {
     picker_open: bool,
     picker_tab_all: bool,
     picker_entries: Vec<ProcPick>,
+    procs_inflight: bool,
+    procs_pending: bool,
     request_capture: bool,
 }
 
 thread_local! {
-    static STATE: RefCell<Option<TasksState>> = RefCell::new(None);
-    static WIN: Cell<isize> = Cell::new(0);
+    static STATE: RefCell<Option<TasksState>> = const { RefCell::new(None) };
+    static WIN: Cell<isize> = const { Cell::new(0) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut TasksState) -> R) -> Option<R> {
@@ -169,7 +172,7 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         None
     };
     let entrance_anchor = shell::cursor_entrance_anchor(hwnd, ui.width, ui.height);
-    let mut st = TasksState {
+    let st = TasksState {
         hwnd,
         owner,
         ui,
@@ -193,6 +196,8 @@ pub fn open(owner: HWND) -> Result<HWND, String> {
         picker_open: false,
         picker_tab_all: false,
         picker_entries: Vec::new(),
+        procs_inflight: false,
+        procs_pending: false,
         request_capture: false,
     };
     STATE.with(|s| *s.borrow_mut() = Some(st));
@@ -301,7 +306,7 @@ fn collect_window_procs() -> Vec<ProcPick> {
         seen.push(exe.clone());
         out.push(ProcPick { exe, title });
     }
-    out.sort_by(|a, b| a.exe.to_ascii_lowercase().cmp(&b.exe.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.exe.to_ascii_lowercase());
     out
 }
 
@@ -336,7 +341,7 @@ fn collect_all_procs() -> Vec<ProcPick> {
         }
         out.push(ProcPick { exe, title: String::new() });
     }
-    out.sort_by(|a, b| a.exe.to_ascii_lowercase().cmp(&b.exe.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.exe.to_ascii_lowercase());
     out
 }
 
@@ -441,11 +446,32 @@ impl TasksState {
     }
 
     fn refresh_process_list(&mut self) {
-        self.picker_entries = if self.picker_tab_all {
-            collect_all_procs()
-        } else {
-            collect_window_procs()
-        };
+        // 进程快照与枚举窗口放到后台线程，避免点击进程选择时卡住界面线程
+        if self.procs_inflight {
+            self.procs_pending = true;
+            return;
+        }
+        self.procs_inflight = true;
+        let all = self.picker_tab_all;
+        shell::spawn_job(self.hwnd, JOB_PROCS, move || {
+            let list = if all { collect_all_procs() } else { collect_window_procs() };
+            Box::new((all, list))
+        });
+    }
+
+    fn on_procs_done(&mut self) {
+        self.procs_inflight = false;
+        if let Some(res) = shell::take_job::<(bool, Vec<ProcPick>)>(self.hwnd, JOB_PROCS) {
+            let (all, list) = *res;
+            if self.picker_open && self.picker_tab_all == all {
+                self.picker_entries = list;
+            }
+        }
+        if self.procs_pending {
+            self.procs_pending = false;
+            self.refresh_process_list();
+        }
+        shell::invalidate(self.hwnd);
     }
 
     fn select_proc(&mut self, exe: &str) {
@@ -632,7 +658,7 @@ impl TasksState {
         self.ui.gfx.stroke_round_rect(field, 10.0, theme.subtle_border, 1.0);
     }
 
-    fn draw_field_text(&mut self, theme: &Theme, field: Rect, edit: HWND, placeholder: &str) {
+    fn draw_field_text(&mut self, _theme: &Theme, field: Rect, edit: HWND, placeholder: &str) {
         let text = ui::get_edit_text(edit);
         let inner = Rect::new(field.x + 9.0, field.y, (field.w - 18.0).max(10.0), field.h);
         if text.is_empty() {
@@ -642,7 +668,7 @@ impl TasksState {
         }
         if ui::edit_has_focus(edit) {
             self.ui.animating = true;
-            if (ui::now_ms() / 530) % 2 == 0 {
+            if (ui::now_ms() / 530).is_multiple_of(2) {
                 let idx = ui::edit_caret_index(edit);
                 let prefix = String::from_utf16_lossy(&text.encode_utf16().take(idx).collect::<Vec<u16>>());
                 let pw = self.ui.text_w(&prefix, 13.0, 400);
@@ -887,16 +913,14 @@ impl TasksState {
                             let tab2 = Rect::new(tab1.right() + 6.0, tabs_y, tab2_w, 26.0);
                             let tab_tk1 = if !self.picker_tab_all { BtnKind::Primary } else { BtnKind::Secondary };
                             let tab_tk2 = if self.picker_tab_all { BtnKind::Primary } else { BtnKind::Secondary };
-                            if self.ui.button_ex(&theme, ui::wid("task_proc_tab_win"), tab1, &t("窗口应用"), 11.5, tab_tk1, BtnIcon::None, true, Some(&t("只列出当前拥有可见窗口的应用"))) {
-                                if self.picker_tab_all {
+                            if self.ui.button_ex(&theme, ui::wid("task_proc_tab_win"), tab1, &t("窗口应用"), 11.5, tab_tk1, BtnIcon::None, true, Some(&t("只列出当前拥有可见窗口的应用")))
+                                && self.picker_tab_all {
                                     switch_tab = Some(false);
                                 }
-                            }
-                            if self.ui.button_ex(&theme, ui::wid("task_proc_tab_all"), tab2, &t("全部进程"), 11.5, tab_tk2, BtnIcon::None, true, Some(&t("列出当前所有正在运行的进程（已过滤系统后台进程）"))) {
-                                if !self.picker_tab_all {
+                            if self.ui.button_ex(&theme, ui::wid("task_proc_tab_all"), tab2, &t("全部进程"), 11.5, tab_tk2, BtnIcon::None, true, Some(&t("列出当前所有正在运行的进程（已过滤系统后台进程）")))
+                                && !self.picker_tab_all {
                                     switch_tab = Some(true);
                                 }
-                            }
                             let ref_r = Rect::new(panel.right() - 12.0 - 64.0, tabs_y, 64.0, 26.0);
                             if self.ui.button_ex(&theme, ui::wid("task_proc_refresh"), ref_r, &t("刷新"), 11.5, BtnKind::Secondary, BtnIcon::None, true, Some(&t("重新扫描当前正在运行的进程"))) {
                                 refresh_pick = true;
@@ -931,11 +955,13 @@ impl TasksState {
                     self.picker_open = !self.picker_open;
                     if self.picker_open {
                         self.picker_tab_all = false;
+                        self.picker_entries.clear();
                         self.refresh_process_list();
                     }
                 }
                 if let Some(all) = switch_tab {
                     self.picker_tab_all = all;
+                    self.picker_entries.clear();
                     self.refresh_process_list();
                     shell::invalidate(self.hwnd);
                 } else if refresh_pick {
@@ -1036,7 +1062,6 @@ impl TasksState {
                     }
                 }
             }
-            cy += list_h + 12.0 - dy;
         }
         for (idx, act) in acts {
             match act {
@@ -1110,6 +1135,14 @@ fn render(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         w32::WM_NCCALCSIZE => shell::nc_calc_size(hwnd, wp, lp),
+        w32::WM_ENTERSIZEMOVE => {
+            shell::start_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
+        w32::WM_EXITSIZEMOVE => {
+            shell::stop_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
         w32::WM_NCACTIVATE => LRESULT(1),
         w32::WM_GETMINMAXINFO => shell::min_max_info(hwnd, lp),
         w32::WM_NCHITTEST => {
@@ -1230,7 +1263,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_COMMAND => {
             let notif = ((wp.0 >> 16) & 0xFFFF) as u32;
-            let id = (wp.0 & 0xFFFF) as usize;
+            let id = wp.0 & 0xFFFF;
             // 输入框内容变化（EN_CHANGE）时立即重绘自绘文字与光标
             if notif == 0x0300 && (id == EDIT_TIME_ID as usize || id == EDIT_MIN_ID as usize || id == EDIT_PROC_ID as usize) {
                 shell::invalidate(hwnd);
@@ -1282,12 +1315,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             LRESULT(0)
         }
+        x if x == w32::WM_APP_JOB_DONE => {
+            with_state(|st| st.on_procs_done());
+            LRESULT(0)
+        }
         w32::WM_CLOSE => {
             with_state(|st| st.request_close = true);
             render(hwnd);
             LRESULT(0)
         }
         w32::WM_DESTROY => {
+            shell::drop_jobs_for_window(hwnd);
             let owner = STATE.with(|s| s.borrow().as_ref().map(|st| st.owner).unwrap_or(HWND(std::ptr::null_mut())));
             STATE.with(|s| {
                 *s.borrow_mut() = None;

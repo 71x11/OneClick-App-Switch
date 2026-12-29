@@ -10,7 +10,7 @@
 
 - 中文界面显示：**应用一键开关**
 - 英文界面显示：**OneClick App Switch**
-- 当前版本：**v1.4.0**
+- 当前版本：**v1.11.0**
 - 运行平台：Windows 10 / 11（64 位）
 - 开源许可证：**GPL-3.0**
 
@@ -30,7 +30,7 @@
 - **分组模式**：为办公、游戏、影音等不同场景创建分组，切换分组即可切换当前管理的应用范围。
 - **定时与触发任务**：支持按指定时间、间隔、进程出现或消失自动执行启动 / 关闭，也支持通过命令行控制。
 - **调试与诊断**：内置调试模式、功能自检、运行日志和诊断报告，方便排查功能联动或启动异常。
-- **界面与外观**：支持圆角、真亚克力（毛玻璃）皮肤、主题色自定义、中英文界面、Resource Han Rounded CN 圆体字体、减少动效、高对比度、多显示器与高 DPI 适配。
+- **界面与外观**：支持圆角、真亚克力（毛玻璃）皮肤、主题色自定义、中英文界面、Resource Han Rounded CN 圆体字体、减少动效、高对比度、多显示器与高 DPI 适配；主窗口会记住上次关闭时的窗口大小，下次启动自动恢复；主界面提供右下角叠放通知、批量操作动画概览数字，以及可把程序拖入窗口任意位置添加的拖放提示条；删除分组、首次关闭选择、导入配置、启动失败与强制结束确认等提示框均为与主界面一致的主题化圆角弹窗，不再使用 Windows 原生消息框。
 - **启动与关闭**：以普通权限运行时，需要管理员权限的应用会正常弹出 UAC，不需要的应用直接启动；关闭应用时优先正常关闭，超时后再强制清理，并可选关闭前确认。
 - **托盘与通知**：支持关闭到托盘、托盘气泡通知、全局快捷键等。
 - **检查更新**：每天首次打开软件时自动检查一次更新，发现新版本会直接弹出更新窗口；也可以在设置页手动点击“检查更新”查询 GitHub Releases，并直接下载最新版安装包、查看进度。下载完成后点击“确认安装更新”，会自动安装并替换当前版本，然后重新启动软件。
@@ -138,7 +138,7 @@ OneClick App Switch/
 
 ### 版本记录
 
-每个版本的修改内容见 [更新日志.txt](更新日志.txt)（内含中文与英文两份记录）。
+每个版本的修改内容见 [更新日志.txt](更新日志.txt)（每个版本条目内中文在上、英文在下，用分隔号隔开，逐版本成对排列）。
 
 ### 许可证
 
@@ -154,7 +154,7 @@ A Windows desktop utility that keeps your frequently used apps and games in one 
 
 - Chinese UI name: **应用一键开关**
 - English UI name: **OneClick App Switch**
-- Current version: **v1.4.0**
+- Current version: **v1.11.0**
 - Platform: Windows 10 / 11 (64-bit)
 - License: **GPL-3.0**
 
@@ -174,7 +174,7 @@ A Windows desktop utility that keeps your frequently used apps and games in one 
 - **Group Mode**: Create separate groups for work, games, media, and other scenarios; switch groups to change which apps are managed.
 - **Scheduled & Triggered Tasks**: Automatically opens or closes apps at a set time, on an interval, or when a process starts or exits; command-line control is also supported.
 - **Debug & Diagnostics**: Built-in debug mode, self-checks, run logs, and diagnostic reports for troubleshooting feature interactions and launch issues.
-- **UI & Appearance**: Rounded corners, true acrylic (frosted glass) skins, custom theme colors, Chinese/English UI, Resource Han Rounded CN font, reduced motion, high contrast, multi-monitor and high-DPI support.
+- **UI & Appearance**: Rounded corners, true acrylic (frosted glass) skins, custom theme colors, Chinese/English UI, Resource Han Rounded CN font, reduced motion, high contrast, multi-monitor and high-DPI support. The main window remembers its size from the last time it was closed and restores it on the next launch; it also includes stacked corner toasts, animated summary numbers for batch actions, and a drag-and-drop hint bar so you can drop programs anywhere on the window to add them. Prompts such as delete-group confirmation, first-close behavior choice, config import confirmation, launch failure, and force-close confirmation are all themed rounded dialogs matching the main UI instead of native Windows message boxes.
 - **Launch & Close**: When running with normal privileges, apps that require administrator rights trigger UAC normally while others launch directly; closing prefers a graceful close first and force-cleans after a timeout, with an optional confirmation before force close.
 - **Tray & Notifications**: Close to tray, tray balloon notifications, global hotkeys, and more.
 - **Update Check**: Once per day on first launch, the app automatically checks for updates and opens the update window when a new version is available. You can also click "Check for Updates" in Settings to query GitHub Releases manually and download the latest package with a progress bar. After downloading, click "Confirm Update" to automatically install it, replace the current version, and restart the app.

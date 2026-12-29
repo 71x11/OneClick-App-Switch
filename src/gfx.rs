@@ -1,4 +1,5 @@
 // Direct2D / DirectWrite / WIC 封装：渲染目标、文本、渐变、位图、内嵌字体
+#![allow(clippy::too_many_arguments)]
 use crate::theme::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,21 +8,20 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F, D2D_SIZE_U, D2D_POINT_2F, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_POINT_2F, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
     ID2D1Image, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_BRUSH_PROPERTIES, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_ELLIPSE, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_ROUND, D2D1_HWND_RENDER_TARGET_PROPERTIES, ID2D1StrokeStyle,
-    ID2D1Bitmap, ID2D1GradientStopCollection, ID2D1ColorContext,
-    D2D1_LAYER_PARAMETERS1, D2D1_LAYER_OPTIONS1, D2D1_LAYER_OPTIONS1_NONE, ID2D1Layer,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_ROUND, ID2D1StrokeStyle,
+    ID2D1Bitmap, ID2D1GradientStopCollection,
+    D2D1_LAYER_PARAMETERS1, D2D1_LAYER_OPTIONS1_NONE, ID2D1Layer,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextLayout, IDWriteInMemoryFontFileLoader, IDWriteFontFile, IDWriteFontSetBuilder1, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use crate::w32;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 功能说明按段落（\n）排版时，段与段之间额外的留白
 pub const PARA_GAP: f32 = 4.0;
@@ -144,7 +145,25 @@ struct Shared {
 }
 
 thread_local! {
-    static SHARED: RefCell<Option<Shared>> = RefCell::new(None);
+    static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
+}
+
+/// 性能模式：开启时优先使用独立/集成显卡 GPU 硬件渲染（Direct3D 11 HARDWARE），
+/// 关闭时改用 CPU 软件光栅化（WARP）以降低显卡占用。默认开启以保持既有 GPU 加速体验。
+static PERFORMANCE_MODE: AtomicBool = AtomicBool::new(true);
+static HARDWARE_RENDERER: AtomicBool = AtomicBool::new(false);
+
+pub fn set_performance_mode(on: bool) {
+    PERFORMANCE_MODE.store(on, Ordering::Relaxed);
+}
+
+pub fn performance_mode_enabled() -> bool {
+    PERFORMANCE_MODE.load(Ordering::Relaxed)
+}
+
+/// 当前进程实际使用的渲染后端是否为 GPU 硬件设备（WARP 回退时为 false）
+pub fn is_hardware_renderer() -> bool {
+    HARDWARE_RENDERER.load(Ordering::Relaxed)
 }
 
 static FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/ResourceHanRoundedCN-Regular.ttf");
@@ -196,19 +215,26 @@ fn init_shared() -> Result<(), String> {
         // D3D11 设备 + D2D 设备：用于 DirectComposition 透明合成（支持真亚克力/毛玻璃底层）
         let mut d3d_dev: Option<ID3D11Device> = None;
         let mut fl = D3D_FEATURE_LEVEL_11_0;
-        let create = D3D11CreateDevice(
-            None,
-            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
-            windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut d3d_dev),
-            Some(&mut fl),
-            None,
-        );
-        if create.is_err() || d3d_dev.is_none() {
-            // 硬件设备不可用（如远程桌面/虚拟机）时退回 WARP 软件设备
+        let mut used_hw = false;
+        if PERFORMANCE_MODE.load(Ordering::Relaxed) {
+            // 性能模式：强制尝试显卡 GPU 硬件设备（Direct3D 11 HARDWARE）
+            let create = D3D11CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_dev),
+                Some(&mut fl),
+                None,
+            );
+            used_hw = create.is_ok() && d3d_dev.is_some();
+        }
+        if !used_hw {
+            // 性能模式关闭时使用 CPU 软件光栅化（WARP）以节省显卡资源；
+            // 性能模式开启但硬件设备不可用（如远程桌面/虚拟机）时也回退到 WARP，保证软件仍能运行。
+            d3d_dev = None;
             let _ = D3D11CreateDevice(
                 None,
                 windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
@@ -221,6 +247,7 @@ fn init_shared() -> Result<(), String> {
                 None,
             );
         }
+        HARDWARE_RENDERER.store(used_hw, Ordering::Relaxed);
         let d3d = d3d_dev.ok_or_else(|| crate::l10n::t("Direct3D 初始化失败"))?;
         let dxgi: IDXGIDevice = d3d.cast().map_err(|e| format!("{}: {}", crate::l10n::t("DXGI 设备获取失败"), e))?;
         // 设备与几何/描边样式等资源必须来自同一工厂实例，否则 EndDraw 报 D2DERR_INCOMPATIBLE_RESOURCE
@@ -330,12 +357,12 @@ fn init_shared() -> Result<(), String> {
 
         // 同时把字体注册给 GDI，供原生 EDIT 子控件使用
         for data in [FONT_REGULAR, FONT_MEDIUM, FONT_BOLD] {
-            let mut num_fonts: u32 = 0;
+            let num_fonts: u32 = 0;
             let _ = windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
                 data.as_ptr() as *const core::ffi::c_void,
                 data.len() as u32,
                 None,
-                &mut num_fonts,
+                &num_fonts,
             );
         }
 
@@ -377,6 +404,195 @@ pub fn font_family_name() -> String {
     shared(|s| s.font_family.clone())
 }
 
+// ---------------- 心电图状态线（独立小图层） ----------------
+// 心电波形单独渲染到一个很小的交换链图层，挂到主窗口 DirectComposition 根视觉之下，
+// 不再每帧重绘整个主界面，避免仅仅为了心电图而让整窗 UI 持续 165Hz 全量刷新。
+
+pub const ECG_PERIOD: f32 = 100.0;
+
+/// 不规则心电波形关键点（周期坐标 0..100，纵轴 0..1）
+pub const ECG_KEYS: &[(f32, f32)] = &[
+    (0.0, 0.04), (6.0, 0.04), (9.0, 0.14), (12.0, 0.04), (15.0, 0.34), (17.8, 0.06), (20.5, 0.22),
+    (23.0, 0.05), (25.5, 0.46), (28.0, 0.08), (30.5, 0.28), (33.0, 0.06), (35.5, 0.62), (37.8, 0.10),
+    (40.0, 0.30), (42.2, 1.00), (44.6, 0.12), (47.0, 0.54), (49.4, 0.16), (52.0, 0.72), (54.6, 0.20),
+    (57.0, 0.42), (59.5, 0.10), (62.0, 0.34), (65.0, 0.26), (67.6, 0.44), (70.2, 0.10), (72.8, 0.24),
+    (75.5, 0.18), (78.5, 0.30), (81.0, 0.08), (84.0, 0.18), (87.0, 0.06), (90.0, 0.12), (93.0, 0.04),
+    (97.0, 0.04), (100.0, 0.04),
+];
+
+pub fn ecg_sample(t: f32) -> f32 {
+    let t = t.rem_euclid(ECG_PERIOD);
+    for w in ECG_KEYS.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if t >= x0 && t <= x1 {
+            let u = if x1 > x0 { (t - x0) / (x1 - x0) } else { 0.0 };
+            return y0 + (y1 - y0) * u;
+        }
+    }
+    0.0
+}
+
+struct EcgOverlay {
+    swap: IDXGISwapChain1,
+    dc: ID2D1DeviceContext,
+    rt: ID2D1RenderTarget,
+    bitmap: Option<ID2D1Bitmap1>,
+    visual: IDCompositionVisual,
+    solid: ID2D1SolidColorBrush,
+    stroke: Option<ID2D1StrokeStyle>,
+    pixel_w: u32,
+    pixel_h: u32,
+    scale: f32,
+    rect: Rect,
+    live: f32,
+    color: Color,
+    animate: bool,
+    enabled: bool,
+    last_px_x: f32,
+    last_px_y: f32,
+}
+
+impl EcgOverlay {
+    fn new(
+        dxgi_device: &IDXGIDevice,
+        dxgi_factory: &IDXGIFactory2,
+        d2d_device: &ID2D1Device,
+        dcomp: &IDCompositionDevice,
+    ) -> Result<EcgOverlay, String> {
+        unsafe {
+            let w0 = 162u32;
+            let h0 = 39u32;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w0,
+                Height: h0,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap: IDXGISwapChain1 = dxgi_factory
+                .CreateSwapChainForComposition(dxgi_device, &desc, None)
+                .map_err(|e| e.to_string())?;
+            let visual: IDCompositionVisual = dcomp.CreateVisual().map_err(|e| e.to_string())?;
+            visual.SetContent(&swap).map_err(|e| e.to_string())?;
+            let dc: ID2D1DeviceContext = d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| e.to_string())?;
+            let rt: ID2D1RenderTarget = dc.cast().map_err(|e| e.to_string())?;
+            rt.SetDpi(96.0, 96.0);
+            rt.SetTextAntialiasMode(windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let bitmap = make_target_bitmap(&dc, &swap)?;
+            let img: ID2D1Image = bitmap.cast().map_err(|e| e.to_string())?;
+            dc.SetTarget(&img);
+            let solid = rt
+                .CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None)
+                .map_err(|e| e.to_string())?;
+            let stroke = shared(|s| {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                };
+                s.factory.CreateStrokeStyle(&props, None).ok()
+            });
+            Ok(EcgOverlay {
+                swap,
+                dc,
+                rt,
+                bitmap: Some(bitmap),
+                visual,
+                solid,
+                stroke,
+                pixel_w: w0,
+                pixel_h: h0,
+                scale: 1.0,
+                rect: Rect::new(0.0, 0.0, 108.0, 26.0),
+                live: 0.0,
+                color: crate::theme::rgb(148, 163, 184),
+                animate: false,
+                enabled: false,
+                last_px_x: -99999.0,
+                last_px_y: -99999.0,
+            })
+        }
+    }
+
+    fn resize(&mut self, pw: u32, ph: u32) {
+        if pw == self.pixel_w && ph == self.pixel_h {
+            return;
+        }
+        unsafe {
+            self.dc.SetTarget(None::<&ID2D1Image>);
+            self.bitmap = None;
+            if self.swap.ResizeBuffers(2, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
+                if let Ok(bmp) = make_target_bitmap(&self.dc, &self.swap) {
+                    if let Ok(img) = bmp.cast::<ID2D1Image>() {
+                        self.dc.SetTarget(&img);
+                    }
+                    self.bitmap = Some(bmp);
+                }
+                self.pixel_w = pw;
+                self.pixel_h = ph;
+            }
+        }
+    }
+
+    fn draw(&mut self, now_ms: u64) {
+        if !self.enabled {
+            return;
+        }
+        unsafe {
+            self.rt.BeginDraw();
+            self.rt.Clear(None);
+            let s = self.scale;
+            let m = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+            self.rt.SetTransform(&m);
+            let phase = if self.animate { (now_ms as f32 * 0.014) % ECG_PERIOD } else { 0.0 };
+            let wave_w = 100.0f32;
+            let wave_amp = 9.0f32;
+            let local_x0 = 4.0f32;
+            let local_cy = 13.0f32;
+            let steps = 140usize;
+            let factory = shared(|sh| sh.factory.clone());
+            if let Ok(geo) = factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F { x: local_x0, y: local_cy - ecg_sample(phase) * 0.45 * wave_amp * self.live },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    for i in 1..=steps {
+                        let px = wave_w * i as f32 / steps as f32;
+                        let u = px / wave_w;
+                        let bell = (std::f32::consts::PI * u).sin().clamp(0.0, 1.0);
+                        let env = 0.45 + 0.55 * bell.powf(1.1);
+                        let v = ecg_sample(px + phase) * env;
+                        sink.AddLine(D2D_POINT_2F {
+                            x: local_x0 + px,
+                            y: local_cy - v * wave_amp * self.live,
+                        });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    self.solid.SetColor(&self.color);
+                    self.rt.DrawGeometry(&geo, &self.solid, 1.7, self.stroke.as_ref());
+                }
+            }
+            // 小图层使用异步呈现，不阻塞 UI 线程等待垂直同步
+            let _ = self.dc.EndDraw(None, None);
+            let _ = self.swap.Present(0, DXGI_PRESENT(0));
+        }
+    }
+}
 // ---------------- 渲染目标 ----------------
 
 pub struct Gfx {
@@ -391,6 +607,7 @@ pub struct Gfx {
     pixel_w: u32,
     pixel_h: u32,
     pub solid: ID2D1SolidColorBrush,
+    ecg: Option<EcgOverlay>,
     pub width: f32,
     pub height: f32,
     pub scale: f32,
@@ -456,12 +673,15 @@ impl Gfx {
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .map_err(|e| format!("{}: {}", crate::l10n::t("设备上下文创建失败"), e))?;
             let rt: ID2D1RenderTarget = dc.cast().map_err(|e| e.to_string())?;
-            let _ = rt.SetDpi(96.0, 96.0);
-            let _ = rt.SetTextAntialiasMode(windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.SetDpi(96.0, 96.0);
+            rt.SetTextAntialiasMode(windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let bitmap = make_target_bitmap(&dc, &swap)?;
             let img: ID2D1Image = bitmap.cast().map_err(|e| e.to_string())?;
             dc.SetTarget(&img);
             let solid = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, None).map_err(|e| e.to_string())?;
+            let ecg = EcgOverlay::new(&dxgi_device, &dxgi_factory, &d2d_device, &dcomp)?;
+            dcomp_visual.AddVisual(&ecg.visual, true, None::<&IDCompositionVisual>).map_err(|e| e.to_string())?;
+            dcomp.Commit().map_err(|e| e.to_string())?;
             Ok(Gfx {
                 hwnd,
                 rt,
@@ -474,6 +694,7 @@ impl Gfx {
                 pixel_w: w,
                 pixel_h: h,
                 solid,
+                ecg: Some(ecg),
                 width: w as f32 / scale,
                 height: h as f32 / scale,
                 scale,
@@ -500,7 +721,7 @@ impl Gfx {
                 return;
             }
             // 释放旧的后备缓冲引用，再调整交换链尺寸
-            let _ = self.dc.SetTarget(None::<&ID2D1Image>);
+            self.dc.SetTarget(None::<&ID2D1Image>);
             self.target_bitmap = None;
             if self.swap.ResizeBuffers(2, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
                 if let Ok(bmp) = make_target_bitmap(&self.dc, &self.swap) {
@@ -546,7 +767,7 @@ impl Gfx {
                 self.entrance_scaled = false;
             }
             if self.entrance_layer {
-                let _ = self.dc.PopLayer();
+                self.dc.PopLayer();
                 self.entrance_layer = false;
             }
             let _ = self.dc.EndDraw(None, None);
@@ -560,8 +781,46 @@ impl Gfx {
     pub fn recommit_composition(&mut self) {
         unsafe {
             let _ = self._dcomp_visual.SetContent(&self.swap);
+            if let Some(o) = &self.ecg {
+                let _ = o.visual.SetContent(&o.swap);
+            }
             let _ = self._dcomp_target.SetRoot(&self._dcomp_visual);
             let _ = self._dcomp.Commit();
+        }
+    }
+
+    /// 由主界面每帧同步心电图小图层的位置、颜色与是否播放，不触发主窗口整窗重绘。
+    pub fn ecg_configure(&mut self, rect: Rect, live: f32, color: Color, visible: bool, animate: bool) {
+        let scale = self.scale;
+        let Some(o) = self.ecg.as_mut() else { return };
+        o.enabled = visible;
+        o.rect = rect;
+        o.live = live.clamp(0.0, 1.0);
+        o.color = color;
+        o.animate = animate;
+        o.scale = scale;
+        let pw = (rect.w * scale).ceil().max(1.0) as u32;
+        let ph = (rect.h * scale).ceil().max(1.0) as u32;
+        o.resize(pw, ph);
+        let px_x = rect.x * scale;
+        let px_y = rect.y * scale;
+        if (px_x - o.last_px_x).abs() > 0.01 || (px_y - o.last_px_y).abs() > 0.01 {
+            unsafe {
+                let _ = o.visual.SetOffsetX2(px_x);
+                let _ = o.visual.SetOffsetY2(px_y);
+            }
+            o.last_px_x = px_x;
+            o.last_px_y = px_y;
+            unsafe {
+                let _ = self._dcomp.Commit();
+            }
+        }
+    }
+
+    /// 仅绘制心电图小图层（约 162×39 像素），不重绘主界面其他内容。
+    pub fn ecg_render(&mut self, now_ms: u64) {
+        if let Some(o) = self.ecg.as_mut() {
+            o.draw(now_ms);
         }
     }
 

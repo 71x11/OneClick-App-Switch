@@ -65,8 +65,8 @@ struct UpdateState {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<UpdateState>> = RefCell::new(None);
-    static WIN: Cell<isize> = Cell::new(0);
+    static STATE: RefCell<Option<UpdateState>> = const { RefCell::new(None) };
+    static WIN: Cell<isize> = const { Cell::new(0) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut UpdateState) -> R) -> Option<R> {
@@ -348,14 +348,11 @@ impl UpdateState {
         let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let cap_title = t("发现新版本");
-        match shell::caption(&mut self.ui, hwnd, &cap_title, false, false, theme::TEXT_SECONDARY) {
-            CapCmd::Close => self.request_close = true,
-            _ => {}
-        }
+        if shell::caption(&mut self.ui, hwnd, &cap_title, false, false, theme::TEXT_SECONDARY) == CapCmd::Close { self.request_close = true }
 
         let x = 24.0;
         let tw = w - 48.0;
-        let mut y = shell::CAPTION_H + 12.0;
+        let y = shell::CAPTION_H + 12.0;
         let head_title = t("发现新版本");
         self.ui.gfx.draw_text_in(Rect::new(x, y, tw, 30.0), &head_title, 23.0, 700, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, true);
         let cur = update::current_version().to_string();
@@ -368,7 +365,7 @@ impl UpdateState {
         let ix = x + 18.0;
         let iw = tw - 36.0;
         let mut cy = card_y + 16.0;
-        let version_lbl = tf("发现新版本 v{0}", &[self.info.version.clone()]);
+        let version_lbl = tf("发现新版本 v{0}", std::slice::from_ref(&self.info.version));
         self.ui.gfx.draw_text_in(Rect::new(ix, cy, iw, 24.0), &version_lbl, 17.0, 700, theme.accent, HAlign::Left, VAlign::Center, false, true);
         cy += 28.0;
         let has_direct = self.info.download_url.is_some();
@@ -401,7 +398,7 @@ impl UpdateState {
         } else {
             t("准备就绪").to_string()
         };
-        let (frac, right_label) = if done {
+        let (frac_target, right_label) = if done {
             (1.0f32, "100%".to_string())
         } else if let Some(tot) = total {
             let f = (dl.downloaded as f32 / tot as f32).clamp(0.0, 1.0);
@@ -423,6 +420,12 @@ impl UpdateState {
             (0.0f32, format!("{:.1} MB", dl.downloaded as f64 / 1_048_576.0))
         } else {
             (0.0f32, "0%".to_string())
+        };
+        // 进度条宽度平滑追赶实际比例，下载回调跳跃时也不会生硬跳变
+        let frac = if reduce {
+            frac_target
+        } else {
+            self.ui.anim_to(ui::wid("upd_frac"), frac_target, 0.085)
         };
         let lh = self.ui.line_h(12.0, 600).max(16.0);
         let status_col = if has_err { theme::DANGER } else if done { theme.accent } else { theme::TEXT_SLATE };
@@ -454,7 +457,7 @@ impl UpdateState {
         } else if self.cancelled {
             (t("已取消下载，可重新点击“下载最新版”。").to_string(), theme::TEXT_SLATE)
         } else if has_direct {
-            (tf("下载文件：{0}", &[self.target_name.clone()]), theme::TEXT_SLATE)
+            (tf("下载文件：{0}", std::slice::from_ref(&self.target_name)), theme::TEXT_SLATE)
         } else {
             (String::new(), theme::TEXT_SLATE)
         };
@@ -555,7 +558,7 @@ fn render(hwnd: HWND) {
             UpdateAction::OpenUrl(url) => {
                 if crate::diag::open_with_default(&url).is_err() {
                     with_state(|st| {
-                        st.open_error = Some(tf("无法打开：{0}", &[url.clone()]));
+                        st.open_error = Some(tf("无法打开：{0}", std::slice::from_ref(&url)));
                     });
                     shell::invalidate(hwnd);
                 }
@@ -564,7 +567,7 @@ fn render(hwnd: HWND) {
                 let p = folder.to_string_lossy().to_string();
                 if crate::diag::open_with_default(&p).is_err() {
                     with_state(|st| {
-                        st.open_error = Some(tf("无法打开：{0}", &[p.clone()]));
+                        st.open_error = Some(tf("无法打开：{0}", std::slice::from_ref(&p)));
                     });
                     shell::invalidate(hwnd);
                 }
@@ -597,6 +600,14 @@ fn render(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         w32::WM_NCCALCSIZE => shell::nc_calc_size(hwnd, wp, lp),
+        w32::WM_ENTERSIZEMOVE => {
+            shell::start_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
+        w32::WM_EXITSIZEMOVE => {
+            shell::stop_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
         w32::WM_NCACTIVATE => LRESULT(1),
         w32::WM_ERASEBKGND => LRESULT(1),
         w32::WM_NCHITTEST => {
@@ -720,13 +731,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let info = STATE.with(|s| s.borrow_mut().take());
             if let Some(st) = info {
                 st.cancel.store(true, Ordering::Relaxed);
-                unsafe {
-                    let mh = mainwin::hwnd();
-                    if !mh.0.is_null() {
-                        shell::invalidate(mh);
-                    }
-                    let _ = st.owner;
+                let mh = mainwin::hwnd();
+                if !mh.0.is_null() {
+                    shell::invalidate(mh);
                 }
+                let _ = st.owner;
             }
             WIN.with(|w| w.set(0));
             LRESULT(0)

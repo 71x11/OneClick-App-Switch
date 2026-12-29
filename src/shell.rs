@@ -1,5 +1,6 @@
 // 公共窗口基础设施：注册窗口类、无边框标题栏、命中测试、消息辅助、后台任务队列、原生文件对话框
 #![allow(dead_code)]
+#![allow(clippy::too_many_arguments)]
 use crate::gfx::Rect;
 use crate::theme::{self, Color, Theme};
 use crate::ui::{self, CursorKind, Ui};
@@ -9,6 +10,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -23,7 +25,8 @@ pub const TIMER_ANIM: usize = 1;
 
 pub type JobPayload = Box<dyn Any + Send>;
 
-static JOBS: Mutex<Vec<(isize, u32, JobPayload)>> = Mutex::new(Vec::new());
+static JOBS: Mutex<Vec<(u64, isize, u32, JobPayload)>> = Mutex::new(Vec::new());
+static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static MINSIZE: RefCell<HashMap<isize, (i32, i32)>> = RefCell::new(HashMap::new());
@@ -33,21 +36,39 @@ pub fn spawn_job(hwnd: HWND, job: u32, f: impl FnOnce() -> JobPayload + Send + '
     let key = hwnd.0 as isize;
     std::thread::spawn(move || {
         let payload = f();
-        JOBS.lock().unwrap().push((key, job, payload));
-        unsafe {
-            w32::PostMessageW(HWND(key as *mut std::ffi::c_void), w32::WM_APP_JOB_DONE, WPARAM(job as usize), LPARAM(0));
+        let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut q = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            q.push((id, key, job, payload));
+        }
+        let ok = unsafe {
+            w32::PostMessageW(HWND(key as *mut std::ffi::c_void), w32::WM_APP_JOB_DONE, WPARAM(job as usize), LPARAM(0))
+        };
+        if ok == 0 {
+            // 目标窗口已销毁：立刻回收结果，避免后台任务对象一直滞留在队列里
+            let mut q = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = q.iter().position(|(jid, _, _, _)| *jid == id) {
+                q.remove(pos);
+            }
         }
     });
 }
 
 pub fn take_job<T: 'static>(hwnd: HWND, job: u32) -> Option<Box<T>> {
-    let mut q = JOBS.lock().unwrap();
+    let mut q = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     let key = hwnd.0 as isize;
-    if let Some(pos) = q.iter().position(|(h, j, _)| *h == key && *j == job) {
-        let (_, _, p) = q.remove(pos);
+    if let Some(pos) = q.iter().position(|(_, h, j, _)| *h == key && *j == job) {
+        let (_, _, _, p) = q.remove(pos);
         return p.downcast::<T>().ok();
     }
     None
+}
+
+/// 窗口销毁时清理所有投递给它、但尚未被取走的后台任务结果。
+pub fn drop_jobs_for_window(hwnd: HWND) {
+    let key = hwnd.0 as isize;
+    let mut q = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    q.retain(|(_, h, _, _)| *h != key);
 }
 
 pub fn hinst() -> HINSTANCE {
@@ -330,7 +351,7 @@ pub fn hit_test(hwnd: HWND, lp: LPARAM, resizable: bool, excludes: &[Rect]) -> L
         }
         let cx = (sx - wr.left) as f32 / scale;
         let cy = (sy - wr.top) as f32 / scale;
-        if cy < CAPTION_H && cy >= 0.0 {
+        if (0.0..CAPTION_H).contains(&cy) {
             for r in excludes {
                 if r.contains(cx, cy) {
                     return LRESULT(w32::HTCLIENT);
@@ -399,7 +420,7 @@ pub fn monitor_refresh_hz() -> u32 {
         }
         let hz = w32::GetDeviceCaps(hdc, w32::VREFRESH);
         w32::ReleaseDC(HWND(std::ptr::null_mut()), hdc);
-        if hz < 30 || hz > 500 {
+        if !(30..=500).contains(&hz) {
             60
         } else {
             hz as u32
@@ -417,32 +438,140 @@ pub fn frame_interval_ms() -> u32 {
         return v;
     }
     let hz = monitor_refresh_hz().max(30);
-    let ms = ((1000.0 / hz as f32).floor() as u32).max(1).min(40);
+    let ms = ((1000.0 / hz as f32).floor() as u32).clamp(1, 40);
     CACHED.store(ms, Ordering::Relaxed);
     ms
 }
 
-pub fn update_anim_timer(hwnd: HWND, animating: bool, flag: &mut bool) {
-    unsafe {
-        if animating && !*flag {
-            w32::SetTimer(hwnd, TIMER_ANIM, frame_interval_ms(), None);
-            *flag = true;
-        } else if !animating && *flag {
-            w32::KillTimer(hwnd, TIMER_ANIM);
-            *flag = false;
+static ANIM_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+fn register_anim_window(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if let Ok(mut list) = ANIM_WINDOWS.lock() {
+        if !list.contains(&raw) {
+            list.push(raw);
         }
     }
 }
 
-/// 动画定时器回调里调用：窗口最小化时不再请求重绘，避免空转
+fn unregister_anim_window(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if let Ok(mut list) = ANIM_WINDOWS.lock() {
+        list.retain(|&x| x != raw);
+    }
+}
+
+/// 窗口隐藏到托盘等场景：立即把窗口移出动画列表，避免后台空转
+pub fn stop_anim_window(hwnd: HWND) {
+    unregister_anim_window(hwnd);
+}
+
+pub fn update_anim_timer(hwnd: HWND, animating: bool, flag: &mut bool) {
+    if animating {
+        // 幂等注册：即使隐藏期间状态标记因重入而没有重置，恢复后也能确保窗口回到动画队列
+        *flag = true;
+        register_anim_window(hwnd);
+    } else {
+        *flag = false;
+        unregister_anim_window(hwnd);
+    }
+}
+
+/// 收集当前可见且未最小化的动画窗口。
+fn active_anim_targets() -> Vec<HWND> {
+    let mut list = match ANIM_WINDOWS.lock() {
+        Ok(l) => l,
+        Err(_) => return Vec::new(),
+    };
+    list.retain(|&raw| unsafe { w32::IsWindow(HWND(raw as *mut c_void)) != 0 });
+    list.iter()
+        .filter_map(|&raw| {
+            let h = HWND(raw as *mut c_void);
+            unsafe {
+                if w32::IsWindowVisible(h) != 0 && w32::IsIconic(h) == 0 {
+                    Some(h)
+                } else {
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// 在主消息循环中按屏幕刷新率驱动一帧动画绘制。
+/// 不通过 PostMessage(WM_TIMER) / 同步 UpdateWindow 连续投递，避免动画消息优先级高于输入消息
+/// 造成消息队列被动画帧淹没、鼠标悬停时界面无响应；
+/// 也不依赖低优先级 WM_PAINT，保证有鼠标输入持续涌入时心电图等常驻动画仍能按帧刷新。
+/// 返回是否真正绘制了一帧。
+pub fn paint_anim_frame_if_due(last_frame: &mut std::time::Instant, active: &mut bool) -> bool {
+    let targets = active_anim_targets();
+    if targets.is_empty() {
+        *active = false;
+        return false;
+    }
+    let interval = std::time::Duration::from_millis(frame_interval_ms().max(1) as u64);
+    if !*active || last_frame.elapsed() >= interval {
+        *active = true;
+        *last_frame = std::time::Instant::now();
+        unsafe {
+            for h in targets {
+                w32::InvalidateRect(h, std::ptr::null(), 0);
+                w32::UpdateWindow(h);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 消息循环等待时长：动画进行中时最多等到下一帧到期，空闲时无限等待。
+pub fn anim_wait_timeout_ms(last_frame: &std::time::Instant, active: bool) -> u32 {
+    if !active {
+        return w32::INFINITE;
+    }
+    let interval = std::time::Duration::from_millis(frame_interval_ms().max(1) as u64);
+    let elapsed = last_frame.elapsed();
+    if elapsed >= interval {
+        return 1;
+    }
+    ((interval - elapsed).as_millis() as u32).max(1)
+}
+
+pub const TIMER_MODAL_ANIM: usize = 2;
+
+unsafe extern "system" fn modal_anim_timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+    let targets = active_anim_targets();
+    for h in targets {
+        w32::InvalidateRect(h, std::ptr::null(), 0);
+        w32::UpdateWindow(h);
+    }
+    // 拖动/缩放窗口进入模态循环时，也要继续驱动心电图小图层
+    crate::mainwin::ecg_modal_tick();
+}
+
+/// 拖动/缩放窗口时系统会进入自带的消息模态循环，主消息循环的动画泵暂时停摆。
+/// 此时改用低优先级 Timer 回调按帧重绘所有动画窗口，让主界面心电图在拖动设置窗口等操作期间保持流动，
+/// 同时不会像高优先级投递消息那样把拖动输入挤掉。
+pub fn start_modal_anim_pump(hwnd: HWND) {
+    let ms = frame_interval_ms().clamp(10, 16);
+    unsafe {
+        w32::SetTimer(hwnd, TIMER_MODAL_ANIM, ms, Some(modal_anim_timer_proc));
+    }
+}
+
+pub fn stop_modal_anim_pump(hwnd: HWND) {
+    unsafe {
+        w32::KillTimer(hwnd, TIMER_MODAL_ANIM);
+    }
+}
+/// 兼容旧调用：仅标记窗口需要重绘（真正的重绘由主消息循环的动画泵按帧驱动）
 pub fn anim_invalidate(hwnd: HWND) {
     unsafe {
-        if w32::IsIconic(hwnd) == 0 {
-            invalidate(hwnd);
+        if w32::IsIconic(hwnd) == 0 && w32::IsWindowVisible(hwnd) != 0 {
+            w32::InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
 }
-
 pub fn invalidate(hwnd: HWND) {
     unsafe {
         w32::InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -514,12 +643,16 @@ pub fn caption(
         (hovered, clicked)
     };
     let mut title_right = close_r.x;
+    let hover_amt = |ui: &mut Ui, id: u64, hov: bool| -> f32 {
+        ui.anim_to(id ^ 0xC0DE_CAFE_0000_0001, if hov { 1.0 } else { 0.0 }, 0.06)
+    };
     if let Some(r) = max_r {
         title_right = title_right.min(r.x);
         let (hov, clicked) = btn(ui, ui::wid("cap_max"), r);
-        if hov {
-            let hov_col = if ui.theme_is_acrylic { theme::rgba(15, 23, 42, 22) } else { theme::rgba(15, 23, 42, 14) };
-            ui.gfx.fill_rect(r, hov_col);
+        let ha = hover_amt(ui, ui::wid("cap_max"), hov);
+        if ha > 0.01 {
+            let a = (if ui.theme_is_acrylic { 22.0 } else { 14.0 } * ha) as u8;
+            ui.gfx.fill_rect(r, theme::with_a(theme::rgb(15, 23, 42), a));
         }
         ui.gfx.draw_glyph(r, if maximized { '\u{E923}' } else { '\u{E922}' }, 9.0, color);
         if clicked {
@@ -529,9 +662,10 @@ pub fn caption(
     if let Some(r) = min_r {
         title_right = title_right.min(r.x);
         let (hov, clicked) = btn(ui, ui::wid("cap_min"), r);
-        if hov {
-            let hov_col = if ui.theme_is_acrylic { theme::rgba(15, 23, 42, 22) } else { theme::rgba(15, 23, 42, 14) };
-            ui.gfx.fill_rect(r, hov_col);
+        let ha = hover_amt(ui, ui::wid("cap_min"), hov);
+        if ha > 0.01 {
+            let a = (if ui.theme_is_acrylic { 22.0 } else { 14.0 } * ha) as u8;
+            ui.gfx.fill_rect(r, theme::with_a(theme::rgb(15, 23, 42), a));
         }
         ui.gfx.draw_glyph(r, '\u{E921}', 10.0, color);
         if clicked {
@@ -540,10 +674,11 @@ pub fn caption(
     }
     {
         let (hov, clicked) = btn(ui, ui::wid("cap_close"), close_r);
-        if hov {
-            ui.gfx.fill_rect(close_r, theme::rgb(232, 17, 35));
+        let ha = hover_amt(ui, ui::wid("cap_close"), hov);
+        if ha > 0.01 {
+            ui.gfx.fill_rect(close_r, theme::with_a(theme::rgb(232, 17, 35), (255.0 * ha) as u8));
         }
-        ui.gfx.draw_glyph(close_r, '\u{E8BB}', 10.0, if hov { theme::WHITE } else { color });
+        ui.gfx.draw_glyph(close_r, '\u{E8BB}', 10.0, theme::blend(theme::WHITE, color, ha));
         if clicked {
             cmd = CapCmd::Close;
         }

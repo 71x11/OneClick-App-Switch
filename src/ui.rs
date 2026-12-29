@@ -1,4 +1,5 @@
 // 轻量立即模式 UI 工具包：按钮 / 开关 / 复选 / 滑块 / 滚动区 / 提示 / 动效
+#![allow(clippy::too_many_arguments)]
 use crate::gfx::{font_family_name, Gfx, HAlign, Rect, VAlign};
 use crate::theme::{self, Color, Theme};
 use crate::util::{from_wide, to_wide};
@@ -8,7 +9,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{HBRUSH, HDC, HFONT, TRANSPARENT};
+use windows::Win32::Graphics::Gdi::{HBRUSH, HDC, HFONT};
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
 pub fn wid(name: &str) -> u64 {
@@ -20,22 +21,38 @@ pub fn wid(name: &str) -> u64 {
     h
 }
 
-/// 独立窗口内容入场进度：约 160ms 内从 96% 放大到 100%，同时从透明淡入。
+/// 缓动函数：先快后慢，末尾收得非常轻，让过渡更顺滑
+pub fn ease_out_cubic(p: f32) -> f32 {
+    let q = 1.0 - p.clamp(0.0, 1.0);
+    1.0 - q * q * q
+}
+
+pub fn ease_out_quart(p: f32) -> f32 {
+    let q = 1.0 - p.clamp(0.0, 1.0);
+    1.0 - q * q * q * q
+}
+
+/// 独立窗口内容入场进度：约 200ms 内从 96.2% 放大到 100%，同时平滑淡入。
 /// 开启“减少动效”时直接返回最终状态。
 pub fn entrance_scale_alpha(now: u64, t0: u64, reduce_motion: bool, animating: &mut bool) -> (f32, f32) {
     if reduce_motion {
         return (1.0, 1.0);
     }
-    let p = (now.saturating_sub(t0) as f32 / 160.0).clamp(0.0, 1.0);
+    let p = (now.saturating_sub(t0) as f32 / 200.0).clamp(0.0, 1.0);
     if p < 1.0 {
         *animating = true;
     }
-    let e = 1.0 - (1.0 - p).powi(3);
-    (0.96 + 0.04 * e, e)
+    let e = ease_out_quart(p);
+    (0.962 + 0.038 * e, e)
 }
 
 pub fn now_ms() -> u64 {
-    crate::core::tick_ms()
+    // 用高精度单调时钟代替 GetTickCount64（后者在部分机器上只有约 15.6ms 粒度），
+    // 避免入场、悬停、滚动等动画的进度按 15.6ms 台阶跳动造成肉眼可见的顿挫。
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let t0 = START.get_or_init(std::time::Instant::now);
+    (t0.elapsed().as_micros() / 1000) as u64 + 1000
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +114,9 @@ pub struct ScrollState {
 
 pub struct Ui {
     pub gfx: Gfx,
+    /// 当前窗口是否为前台激活窗口：失焦（例如被设置窗口覆盖）时不响应悬停高亮/呼吸动画，
+    /// 避免后台窗口继续以高帧率重绘，与前台动画争抢绘制时间造成偶发卡顿。
+    pub window_active: bool,
     pub hwnd: HWND,
     pub width: f32,
     pub height: f32,
@@ -131,6 +151,8 @@ pub struct Ui {
     tip_id: Option<u64>,
     tip_since: u64,
     tip_text: String,
+    tip_pos: (f32, f32),
+    tip_alpha: f32,
     // 字体格式缓存大小
     pub theme_is_acrylic: bool,
     /// 减少动效：跳过悬停呼吸、按压缩放、平滑滚动、淡入淡出等动画
@@ -145,6 +167,7 @@ impl Ui {
         let height = gfx.height;
         Ok(Ui {
             gfx,
+            window_active: true,
             hwnd,
             width,
             height,
@@ -173,6 +196,8 @@ impl Ui {
             tip_id: None,
             tip_since: 0,
             tip_text: String::new(),
+            tip_pos: (0.0, 0.0),
+            tip_alpha: 0.0,
             theme_is_acrylic: false,
             reduce_motion: false,
         })
@@ -196,27 +221,64 @@ impl Ui {
         self.hit_clip_stack.clear();
         self.cursor = CursorKind::Arrow;
         self.cursor_set = false;
+        unsafe {
+            self.window_active = crate::w32::GetForegroundWindow() == self.hwnd;
+        }
         self.gfx.begin(clear);
     }
 
     pub fn end_frame(&mut self) -> bool {
-        // 提示条
+        // 提示条：延迟后平滑淡入并轻微放大，移开鼠标时柔和淡出（减少动效时直接显示/隐藏）
+        let reduce = self.reduce_motion;
+        if !self.window_active {
+            self.tip_candidate = None;
+            self.tip_id = None;
+            self.tip_alpha = 0.0;
+        }
+        let now = now_ms();
+        let delay = if reduce { 0 } else { 420 };
+        let fade_ms = if reduce { 0.0 } else { 130.0 };
         if let Some((id, text)) = self.tip_candidate.clone() {
             if self.tip_id != Some(id) {
                 self.tip_id = Some(id);
-                self.tip_since = now_ms();
+                self.tip_since = now;
                 self.tip_text = text;
+                self.tip_alpha = if reduce { 1.0 } else { 0.0 };
             } else if self.tip_text != text {
                 self.tip_text = text;
             }
-            let elapsed = now_ms().saturating_sub(self.tip_since);
-            if elapsed >= 550 {
-                self.draw_tooltip();
-            } else {
+            // 悬停期间提示跟随鼠标更新位置；淡出时保留最后位置
+            self.tip_pos = self.mouse;
+            let elapsed = now.saturating_sub(self.tip_since);
+            if elapsed < delay {
                 self.animating = true;
+            } else if reduce {
+                self.tip_alpha = 1.0;
+                self.draw_tooltip(1.0);
+            } else {
+                let p = ((elapsed - delay) as f32 / fade_ms).clamp(0.0, 1.0);
+                let a = ease_out_cubic(p);
+                self.tip_alpha = a;
+                if p < 1.0 {
+                    self.animating = true;
+                }
+                self.draw_tooltip(a);
             }
-        } else {
-            self.tip_id = None;
+        } else if self.tip_id.is_some() {
+            if reduce {
+                self.tip_alpha = 0.0;
+                self.tip_id = None;
+            } else {
+                let k = 1.0 - (-self.dt / 0.05).exp();
+                self.tip_alpha -= self.tip_alpha * k;
+                if self.tip_alpha <= 0.012 {
+                    self.tip_alpha = 0.0;
+                    self.tip_id = None;
+                } else {
+                    self.animating = true;
+                    self.draw_tooltip(self.tip_alpha);
+                }
+            }
         }
         self.release_pending = false;
         self.press_fresh = false;
@@ -235,7 +297,11 @@ impl Ui {
         self.animating
     }
 
-    fn draw_tooltip(&mut self) {
+    fn draw_tooltip(&mut self, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.005 {
+            return;
+        }
         let text = self.tip_text.clone();
         if text.is_empty() {
             return;
@@ -249,8 +315,9 @@ impl Ui {
         let pad_y = 7.0;
         let bw = w + pad_x * 2.0;
         let bh = h + pad_y * 2.0;
-        let mut x = self.mouse.0 + 14.0;
-        let mut y = self.mouse.1 + 20.0;
+        let (mx, my) = self.tip_pos;
+        let mut x = mx + 14.0;
+        let mut y = my + 20.0;
         if x + bw > self.width - 4.0 {
             x = self.width - bw - 4.0;
         }
@@ -258,16 +325,25 @@ impl Ui {
             x = 4.0;
         }
         if y + bh > self.height - 4.0 {
-            y = self.mouse.1 - bh - 8.0;
+            y = my - bh - 8.0;
         }
         if y < 4.0 {
             y = 4.0;
         }
         let r = Rect::new(x, y, bw, bh);
-        self.shadow(r, 6.0, 0.16);
-        self.gfx.fill_round_rect(r, 6.0, theme::rgb(255, 255, 255));
-        self.gfx.stroke_round_rect(r, 6.0, theme::rgb(203, 213, 225), 1.0);
-        self.gfx.draw_text_in(Rect::new(x + pad_x, y + pad_y, w, h), &text, 12.0, 400, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Top, true, false);
+        // 轻微从左上角放大 + 淡入，保持贴近鼠标的浮层感
+        let s = 0.972 + 0.028 * alpha;
+        if (s - 1.0).abs() > 0.0005 {
+            self.gfx.push_scale_about(r.x, r.y + 8.0, s);
+        }
+        self.shadow(r, 8.0, 0.24 * alpha);
+        // 参考 floating-ui：深色浮层 + 高对比浅色文字，靠近窗口边缘自动翻转/收拢
+        self.gfx.fill_round_rect(r, 8.0, theme::with_a(theme::rgb(15, 23, 42), (255.0 * alpha) as u8));
+        self.gfx.stroke_round_rect(r, 8.0, theme::with_a(theme::WHITE, (28.0 * alpha) as u8), 1.0);
+        self.gfx.draw_text_in(Rect::new(x + pad_x, y + pad_y, w, h), &text, 12.0, 400, theme::with_a(theme::WHITE, (255.0 * alpha) as u8), HAlign::Left, VAlign::Top, true, false);
+        if (s - 1.0).abs() > 0.0005 {
+            self.gfx.pop_transform();
+        }
     }
 
     fn measure_wrapped_height(&mut self, text: &str, width: f32, size: f32, weight: u32) -> f32 {
@@ -285,7 +361,7 @@ impl Ui {
     // ---------------- 命中与按压 ----------------
 
     pub fn hover(&self, r: Rect) -> bool {
-        if self.blocked || !self.mouse_inside {
+        if self.blocked || !self.mouse_inside || !self.window_active {
             return false;
         }
         if let Some(clip) = self.hit_clip_stack.last() {
@@ -310,7 +386,13 @@ impl Ui {
         }
         if !hovered {
             self.hover_since.remove(&id);
-            return self.anim_to(id, 1.0, 0.045);
+            if !self.window_active {
+                // 窗口失焦（如被设置窗口覆盖）时直接归位，不再做回弹动画，
+                // 避免后台窗口在入场动画期间继续占用绘制时间导致前台掉帧。
+                self.anims.insert(id, 1.0);
+                return 1.0;
+            }
+            return self.anim_to(id, 1.0, 0.06);
         }
         // 周期 900ms，从 1.0 平滑放大到 hover_scale，再缩回 1.0，反复循环
         let now = now_ms();
@@ -331,16 +413,17 @@ impl Ui {
         }
         let pressed = self.press_target == Some(id) && self.lbutton_down;
         if hovered && pressed {
-            return self.anim_to(id, 0.96, 0.045);
+            return self.anim_to(id, 0.96, 0.04);
+        }
+        if !self.window_active {
+            self.hover_since.remove(&id);
+            self.anims.insert(id, 1.0);
+            return 1.0;
         }
         self.breathe_scale(id, hovered, hover_scale)
     }
 
-    pub fn anim_to(&mut self, id: u64, target: f32, tau: f32) -> f32 {
-        if self.reduce_motion {
-            self.anims.insert(id, target);
-            return target;
-        }
+    fn anim_to_impl(&mut self, id: u64, target: f32, tau: f32) -> f32 {
         let v = match self.anims.get(&id) {
             Some(v) => *v,
             None => {
@@ -359,6 +442,25 @@ impl Ui {
         self.anims.insert(id, nv);
         self.animating = true;
         nv
+    }
+
+    pub fn anim_to(&mut self, id: u64, target: f32, tau: f32) -> f32 {
+        if self.reduce_motion || !self.window_active {
+            // 失焦窗口不做过渡动画：直接落到目标值，避免后台窗口归还悬停/提示动画时
+            // 继续占用帧预算，与前台窗口的入场动画争抢绘制时间。
+            self.anims.insert(id, target);
+            return target;
+        }
+        self.anim_to_impl(id, target, tau)
+    }
+
+    /// 与 anim_to 相同，但即使窗口不是前台也继续平滑过渡（用于需要持续播放的常驻动画指标）
+    pub fn anim_to_always(&mut self, id: u64, target: f32, tau: f32) -> f32 {
+        if self.reduce_motion {
+            self.anims.insert(id, target);
+            return target;
+        }
+        self.anim_to_impl(id, target, tau)
     }
 
     pub fn anim_get(&self, id: u64, default: f32) -> f32 {
@@ -401,8 +503,9 @@ impl Ui {
         let clicked = enabled && self.release_pending && self.press_target == Some(id) && self.hover(rect);
         let s = self.press_scale(id, hovered, 1.03);
         let pressed = self.press_target == Some(id) && self.lbutton_down && hovered;
-        let dim = if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
-        let op = if enabled { dim } else { 0.5 };
+        // 悬停/按下的明暗变化也做平滑过渡，避免颜色瞬间跳变
+        let dim_target = if !enabled { 0.5 } else if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
+        let op = self.anim_to(id ^ 0x9E37_79B9_7F4A_7C15, dim_target, 0.055);
 
         self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
         match kind {
@@ -480,34 +583,42 @@ impl Ui {
                 }
             }
             BtnKind::SmallStart | BtnKind::SmallClose => {
-                let (bg, fg, bd) = if !enabled {
+                let (bg0, fg0, bd0) = if !enabled {
                     (theme::rgb(248, 250, 252), theme::rgb(160, 170, 184), theme::rgb(229, 234, 241))
                 } else if kind == BtnKind::SmallStart {
                     (theme.accent_soft, theme.accent, theme.accent_soft_border)
                 } else {
                     (theme::WHITE, theme::rgb(220, 38, 38), theme::rgb(254, 202, 202))
                 };
+                let (bg, fg, bd) = if enabled && op < 1.0 {
+                    (theme::blend(bg0, theme::WHITE, op), theme::blend(fg0, theme::WHITE, op), theme::blend(bd0, theme::WHITE, op))
+                } else {
+                    (bg0, fg0, bd0)
+                };
                 self.gfx.fill_round_rect(rect, 12.0, bg);
                 self.gfx.stroke_round_rect(rect, 12.0, bd, 1.0);
                 self.gfx.draw_text_in(rect, label, 12.0, 600, fg, HAlign::Center, VAlign::Center, false, false);
             }
             BtnKind::Icon => {
-                let fg = if !enabled { theme::with_a(theme::rgb(148, 163, 184), 40) } else if hovered { theme::rgb(220, 38, 38) } else { theme::rgb(148, 163, 184) };
-                if hovered {
-                    self.gfx.fill_round_rect(rect, 12.0, theme::rgba(241, 245, 249, 230));
+                let hv_target = if enabled && hovered { 1.0 } else { 0.0 };
+                let hv = self.anim_to(id ^ 0x1C0_9F00, hv_target, 0.065);
+                let fg_base = if !enabled { theme::rgb(148, 163, 184) } else { theme::blend(theme::rgb(220, 38, 38), theme::rgb(148, 163, 184), hv) };
+                let fg = if !enabled { theme::with_a(fg_base, 40) } else { fg_base };
+                if hv > 0.01 {
+                    self.gfx.fill_round_rect(rect, 12.0, theme::with_a(theme::rgb(241, 245, 249), (230.0 * hv) as u8));
                 }
                 self.gfx.draw_text_in(rect, label, 14.0, 600, fg, HAlign::Center, VAlign::Center, false, false);
             }
             BtnKind::Plain => {
+                let hv_target = if enabled && hovered { 1.0 } else { 0.0 };
+                let hv = self.anim_to(id ^ 0x0F1A_1A00, hv_target, 0.065);
                 let col = if !enabled {
                     theme::TEXT_TERTIARY
-                } else if hovered {
-                    theme.accent
                 } else {
-                    theme::TEXT_SLATE
+                    theme::blend(theme.accent, theme::TEXT_SLATE, hv)
                 };
-                if hovered {
-                    self.gfx.fill_round_rect(rect, 8.0, theme::rgba(241, 245, 249, 200));
+                if hv > 0.01 {
+                    self.gfx.fill_round_rect(rect, 8.0, theme::with_a(theme::rgb(241, 245, 249), (200.0 * hv) as u8));
                 }
                 self.gfx.draw_text_in(rect, label, 12.0, 600, col, HAlign::Center, VAlign::Center, false, false);
             }
@@ -537,15 +648,17 @@ impl Ui {
         let clicked = enabled && self.release_pending && self.press_target == Some(id) && self.hover(rect);
         let s = self.press_scale(id, hovered, 1.035);
         self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
-        if selected {
-            self.gfx.fill_linear_gradient(rect, 10.0, (rect.x, rect.y), (rect.right(), rect.bottom()), &[(0.0, theme.accent), (1.0, theme.accent_grad_end)]);
-            self.gfx.draw_text_in(rect, label, 12.0, 600, theme::WHITE, HAlign::Center, VAlign::Center, false, false);
-        } else {
-            let bg = if hovered { theme::rgb(244, 247, 251) } else { theme::WHITE };
-            self.gfx.fill_round_rect(rect, 10.0, bg);
-            self.gfx.stroke_round_rect(rect, 10.0, theme::rgb(217, 225, 236), 1.0);
-            self.gfx.draw_text_in(rect, label, 12.0, 600, theme::rgb(51, 65, 85), HAlign::Center, VAlign::Center, false, false);
-        }
+        // 标签选中与悬停状态平滑过渡，不再瞬间切换底色和文字颜色
+        let sel = self.anim_to(id ^ 0x51ED_7AB1, if selected { 1.0 } else { 0.0 }, 0.065);
+        let hov = self.anim_to(id ^ 0x7A3C_9B22, if hovered && !selected { 1.0 } else { 0.0 }, 0.07);
+        let base = theme::blend(theme::rgb(244, 247, 251), theme::WHITE, hov);
+        let c0 = theme::blend(theme.accent, base, sel);
+        let c1 = theme::blend(theme.accent_grad_end, base, sel);
+        self.gfx.fill_linear_gradient(rect, 10.0, (rect.x, rect.y), (rect.right(), rect.bottom()), &[(0.0, c0), (1.0, c1)]);
+        let bd = theme::blend(theme.accent, theme::rgb(217, 225, 236), sel);
+        self.gfx.stroke_round_rect(rect, 10.0, bd, 1.0);
+        let txt = theme::blend(theme::WHITE, theme::rgb(51, 65, 85), sel);
+        self.gfx.draw_text_in(rect, label, 12.0, 600, txt, HAlign::Center, VAlign::Center, false, false);
         self.gfx.pop_transform();
         if let Some(tp) = tooltip {
             if hovered {
@@ -592,7 +705,7 @@ impl Ui {
             SwitchKind::Row => (46.0, 26.0, 20.0, 3.0),
         };
         let anim_id = id ^ 0x5555_1234_0000_0000;
-        let pos = self.anim_to(anim_id, if on { 1.0 } else { 0.0 }, 0.055);
+        let pos = self.anim_to(anim_id, if on { 1.0 } else { 0.0 }, 0.065);
         let alpha = if enabled { 1.0 } else { 0.5 };
         let track_r = Rect::new(rect.right() - track_w, rect.cy() - track_h / 2.0, track_w, track_h);
         // 标签（可选）
@@ -602,23 +715,23 @@ impl Ui {
                 SwitchKind::Item => 11.5,
                 SwitchKind::Row => 12.0,
             };
-            let fg = if !enabled {
-                theme::with_a(theme::blend(if on { theme.accent_text } else { theme::rgb(71, 85, 105) }, theme::WHITE, 0.5), 255)
-            } else if on {
-                theme.accent_text
-            } else if kind == SwitchKind::Item {
+            let off_fg = if kind == SwitchKind::Item {
                 theme::rgb(100, 116, 139)
             } else {
                 theme::rgb(71, 85, 105)
             };
+            let base_fg = theme::blend(theme.accent_text, off_fg, pos);
+            let fg = if !enabled {
+                theme::with_a(theme::blend(base_fg, theme::WHITE, 0.5), 255)
+            } else {
+                base_fg
+            };
             let label_r = Rect::new(rect.x, rect.y, (track_r.x - rect.x - 6.0).max(0.0), rect.h);
             self.gfx.draw_text_in(label_r, label, fs, 600, fg, HAlign::Right, VAlign::Center, false, true);
         }
-        let track_col = if on {
-            theme::with_a(theme.accent, (255.0 * alpha) as u8)
-        } else {
-            theme::with_a(theme::rgb(210, 219, 231), (255.0 * alpha) as u8)
-        };
+        // 轨道颜色随滑块位置平滑过渡，而不是切换瞬间变色
+        let track_base = theme::blend(theme.accent, theme::rgb(210, 219, 231), pos);
+        let track_col = theme::with_a(track_base, (255.0 * alpha) as u8);
         self.gfx.fill_round_rect(track_r, track_h / 2.0, track_col);
         let travel = track_w - knob - pad * 2.0;
         let kx = track_r.x + pad + travel * pos;
@@ -649,14 +762,21 @@ impl Ui {
         let clicked = enabled && self.release_pending && self.press_target == Some(id) && self.hover(rect);
         let alpha = if enabled { 1.0 } else { 0.45 };
         let bx = Rect::new(rect.x + 2.0, rect.cy() - 8.0, 16.0, 16.0);
-        if checked {
-            self.gfx.fill_round_rect(bx, 4.0, theme::with_a(theme.accent, (255.0 * alpha) as u8));
+        let ck = self.anim_to(id ^ 0xC4EC_5A11, if checked { 1.0 } else { 0.0 }, 0.06);
+        let bg = theme::blend(theme.accent, theme::WHITE, ck);
+        let bd = theme::blend(theme.accent, theme::rgb(203, 213, 225), ck);
+        self.gfx.fill_round_rect(bx, 4.0, theme::with_a(bg, (255.0 * alpha) as u8));
+        self.gfx.stroke_round_rect(bx, 4.0, theme::with_a(bd, (255.0 * alpha) as u8), 1.5);
+        if ck > 0.03 {
             let cx = bx.cx();
             let cy = bx.cy();
-            self.gfx.polyline(&[(cx - 4.2, cy + 0.2), (cx - 1.2, cy + 3.2), (cx + 4.4, cy - 3.2)], theme::WHITE, 2.0, false, false);
-        } else {
-            self.gfx.fill_round_rect(bx, 4.0, theme::with_a(theme::WHITE, (255.0 * alpha) as u8));
-            self.gfx.stroke_round_rect(bx, 4.0, theme::rgb(203, 213, 225), 1.5);
+            self.gfx.polyline(
+                &[(cx - 4.2, cy + 0.2), (cx - 1.2, cy + 3.2), (cx + 4.4, cy - 3.2)],
+                theme::with_a(theme::WHITE, (255.0 * alpha * ck) as u8),
+                2.0,
+                false,
+                false,
+            );
         }
         if !label.is_empty() {
             let col = if enabled { theme::TEXT_BODY } else { theme::TEXT_TERTIARY };
@@ -745,20 +865,20 @@ impl Ui {
         let diff = st.target - st.cur;
         if self.reduce_motion {
             st.cur = st.target;
-        } else if diff.abs() > 0.25 {
-            let k = 1.0 - (-self.dt / 0.05).exp();
+        } else if diff.abs() > 0.20 {
+            let k = 1.0 - (-self.dt / 0.068).exp();
             st.cur += diff * k;
             self.animating = true;
         } else {
             st.cur = st.target;
         }
-        // 滚动条可见度
+        // 滚动条可见度（柔和淡入淡出）
         let want_alpha = if st.dragging || st.bar_hover || now.saturating_sub(st.last_active) < 1000 { 1.0 } else { 0.0 };
         let cur_alpha = st.alpha;
-        let na = if self.reduce_motion || (cur_alpha - want_alpha).abs() < 0.01 {
+        let na = if self.reduce_motion || (cur_alpha - want_alpha).abs() < 0.008 {
             want_alpha
         } else {
-            let k = 1.0 - (-self.dt / 0.14).exp();
+            let k = 1.0 - (-self.dt / 0.16).exp();
             self.animating = true;
             cur_alpha + (want_alpha - cur_alpha) * k
         };
@@ -778,8 +898,8 @@ impl Ui {
             self.hover_id = Some(id);
             self.cursor = CursorKind::Hand;
         }
-        if self.mouse_inside && self.press_fresh && self.lbutton_down && self.press_target.is_none() && st.max > 0.0 {
-            if hover_bar {
+        if self.mouse_inside && self.press_fresh && self.lbutton_down && self.press_target.is_none() && st.max > 0.0
+            && hover_bar {
                 // 滚动条任意位置按下都可拖动：按在滑块上保持抓取偏移；
                 // 按在空白轨道上则让滑块中心直接对齐鼠标位置，再跟随拖动（不再整页跳转）
                 let on_thumb = if horizontal {
@@ -800,7 +920,6 @@ impl Ui {
                 st.last_active = now;
                 self.press_target = Some(id);
             }
-        }
         // 拖动
         let dragging = self.scrolls.get(&id).map(|s| s.dragging).unwrap_or(false);
         if dragging && self.lbutton_down {
@@ -926,8 +1045,8 @@ impl Ui {
         let clicked = enabled && self.release_pending && self.press_target == Some(id) && self.hover(rect);
         let s = self.press_scale(id, hovered, 1.03);
         let pressed = self.press_target == Some(id) && self.lbutton_down && hovered;
-        let dim = if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
-        let op = if enabled { dim } else { 0.5 };
+        let dim_target = if !enabled { 0.5 } else if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
+        let op = self.anim_to(id ^ 0x9E37_79B9_7F4A_7C15, dim_target, 0.055);
         self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
         match kind {
             BtnKind::Primary | BtnKind::PrimarySmall => {
@@ -1019,7 +1138,7 @@ fn scrollbar_geom(area: Rect, max: f32, viewport: f32, content: f32, cur: f32, h
 thread_local! {
     static EDIT_BRUSHES: RefCell<HashMap<u32, HBRUSH>> = RefCell::new(HashMap::new());
     static EDIT_FONTS: RefCell<HashMap<(i32, i32), HFONT>> = RefCell::new(HashMap::new());
-    static EDIT_LIST: RefCell<Vec<EditInfo>> = RefCell::new(Vec::new());
+    static EDIT_LIST: RefCell<Vec<EditInfo>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy)]
@@ -1151,7 +1270,7 @@ pub fn handle_ctlcolor(wparam: WPARAM, lparam: LPARAM, bg_hex: (u8, u8, u8), tex
         let c = (bg_hex.0 as u32) | ((bg_hex.1 as u32) << 8) | ((bg_hex.2 as u32) << 16);
         let brush = EDIT_BRUSHES.with(|m| {
             let mut m = m.borrow_mut();
-            *m.entry(c).or_insert_with(|| unsafe { w32::CreateSolidBrush(COLORREF(c)) })
+            *m.entry(c).or_insert_with(|| w32::CreateSolidBrush(COLORREF(c)))
         });
         brush.0 as isize
     }
@@ -1163,12 +1282,10 @@ pub fn intercept_edit_key(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) ->
         return false;
     }
     let vk = msg.wParam.0 as u32;
-    if vk != w32::VK_RETURN && vk != w32::VK_ESCAPE {
-        return false;
-    }
     let focus = unsafe { w32::GetFocus() };
     let found = EDIT_LIST.with(|l| l.borrow().iter().find(|e| e.edit == focus).copied());
-    if let Some(info) = found {
+    let Some(info) = found else { return false; };
+    if vk == w32::VK_RETURN || vk == w32::VK_ESCAPE {
         unsafe {
             w32::PostMessageW(info.owner, WM_APP_EDIT_KEY, WPARAM(vk as usize), LPARAM(info.id as isize));
         }

@@ -27,7 +27,7 @@ struct CapState {
 }
 
 thread_local! {
-    static CAP: RefCell<Option<CapState>> = RefCell::new(None);
+    static CAP: RefCell<Option<CapState>> = const { RefCell::new(None) };
 }
 
 fn cref(r: u8, g: u8, b: u8) -> COLORREF {
@@ -413,7 +413,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = (origin_x, origin_y);
             let point_mode = w < 8 || h < 8;
             let sel = RECT { left: sx1, top: sy1, right: sx2, bottom: sy2 };
-            let probe_pt = if point_mode { p } else { p };
+            let probe_pt = p;
             let exe = find_target(sel, point_mode, probe_pt).and_then(resolve_exe);
             close_and_finish(hwnd, exe);
             LRESULT(0)

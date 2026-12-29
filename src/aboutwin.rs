@@ -24,7 +24,11 @@ struct ChangeEntry {
 const CHANGELOG_EN_SEPARATOR: &str = "==================== English ====================";
 
 fn parse_changelog(text: &str) -> Vec<ChangeEntry> {
-    let want_english = crate::l10n::is_english();
+    parse_changelog_for(text, crate::l10n::is_english())
+}
+
+/// 按界面语言解析更新日志：每个版本的英文内容位于分隔号之后，逐版本成对排列
+fn parse_changelog_for(text: &str, want_english: bool) -> Vec<ChangeEntry> {
     let mut in_english = false;
     let mut entries: Vec<ChangeEntry> = Vec::new();
     for raw in text.lines() {
@@ -77,8 +81,8 @@ struct AboutState {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<AboutState>> = RefCell::new(None);
-    static WIN: Cell<isize> = Cell::new(0);
+    static STATE: RefCell<Option<AboutState>> = const { RefCell::new(None) };
+    static WIN: Cell<isize> = const { Cell::new(0) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut AboutState) -> R) -> Option<R> {
@@ -363,7 +367,7 @@ impl AboutState {
                 self.fit_height(hwnd, w, y, hist_total, h);
             }
             let off = self.ui.begin_scroll(sid, area, hist_total, area.h, false);
-            let mut cy = area.y - off;
+            let cy = area.y - off;
             if cy < area.bottom() + 20.0 && cy + hist_h > area.y - 20.0 {
                 self.ui.card(&theme, Rect::new(card_x, cy, card_w, hist_h), 20.0);
                 self.ui.gfx.draw_text_in(Rect::new(ix, cy + 15.0, iw, lh15 + 2.0), &hist_title, 15.0, 700, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, false);
@@ -521,6 +525,14 @@ fn render(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         w32::WM_NCCALCSIZE => shell::nc_calc_size(hwnd, wp, lp),
+        w32::WM_ENTERSIZEMOVE => {
+            shell::start_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
+        w32::WM_EXITSIZEMOVE => {
+            shell::stop_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
         w32::WM_NCACTIVATE => LRESULT(1),
         w32::WM_GETMINMAXINFO => shell::min_max_info(hwnd, lp),
         w32::WM_NCHITTEST => {
@@ -667,5 +679,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         _ => unsafe { w32::DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "[1.0.1] - 2026-01-02\n- 中文一\n- 中文二续行\n==================== English ====================\n- English one\n- English two\n[1.0.0] - 2026-01-01\n- 旧版中文\n==================== English ====================\n- Old English\n";
+
+    #[test]
+    fn parses_paired_english_changelog_by_version() {
+        let entries = parse_changelog_for(SAMPLE, true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].version, "1.0.1");
+        assert_eq!(entries[0].changes, vec!["English one", "English two"]);
+        assert_eq!(entries[1].version, "1.0.0");
+        assert_eq!(entries[1].changes, vec!["Old English"]);
+    }
+
+    #[test]
+    fn parses_chinese_changelog_and_joins_wrapped_lines() {
+        let entries = parse_changelog_for(SAMPLE, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].changes, vec!["中文一", "中文二续行"]);
+        assert_eq!(entries[1].changes, vec!["旧版中文"]);
+    }
+
+    #[test]
+    fn changelog_keeps_latest_three_entries() {
+        let mut text = String::new();
+        for i in (1..=5).rev() {
+            text.push_str(&format!("[1.0.{}] - 2026-01-0{}\n- item {}\n==================== English ====================\n- item {}\n", i, i, i, i));
+        }
+        let entries = parse_changelog_for(&text, true);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].version, "1.0.5");
+        assert_eq!(entries[2].version, "1.0.3");
     }
 }

@@ -1,4 +1,5 @@
 // 检查 GitHub Releases 最新版本（使用系统自带 WinHTTP，不引入额外依赖）
+#![allow(clippy::upper_case_acronyms)]
 use crate::l10n::{t, tf};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -462,6 +463,7 @@ fn apply_update_helper(target: &Path, downloaded: &Path, pid: u32) -> Result<(),
     if let Ok(meta) = std::fs::metadata(target) {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = std::fs::set_permissions(target, perms);
         }
@@ -519,10 +521,9 @@ fn schedule_helper_cleanup() {
 fn split_url(url: &str) -> Option<(&str, &str, bool)> {
     let (rest, secure) = if let Some(r) = url.strip_prefix("https://") {
         (r, true)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (r, false)
     } else {
-        return None;
+        let r = url.strip_prefix("http://")?;
+        (r, false)
     };
     let (host_port, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),

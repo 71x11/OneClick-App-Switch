@@ -33,7 +33,7 @@ use crate::l10n::t;
 use crate::util::to_wide;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::MSG;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -143,11 +143,10 @@ fn real_main() {
             i += 1;
         }
     }
-    if !ui_mode && core::is_process_elevated() {
-        if elevation::try_run_elevated_host(&args) {
+    if !ui_mode && core::is_process_elevated()
+        && elevation::try_run_elevated_host(&args) {
             return;
         }
-    }
     // 提高系统定时器精度到 1ms，保证动画帧间隔能按显示器刷新率取整（而非默认 15.6ms 粒度）
     unsafe {
         w32::timeBeginPeriod(1);
@@ -163,6 +162,8 @@ fn real_main() {
     unsafe {
         w32::CoInitializeEx(std::ptr::null(), 0x2 /* COINIT_APARTMENTTHREADED */);
     }
+    // 在创建设备前应用“性能模式”：开启时使用 GPU 硬件渲染，关闭时使用 CPU 软件渲染
+    gfx::set_performance_mode(cfg.settings.performance_mode);
     if let Err(e) = gfx::init_graphics() {
         let text = format!("{}{}", t("程序启动失败："), e);
         let wt = to_wide(&text);
@@ -192,24 +193,41 @@ fn real_main() {
     }
 
     unsafe {
-        let mut msg: MSG = std::mem::zeroed();
+        let mut last_frame = std::time::Instant::now();
+        let mut last_ecg = std::time::Instant::now();
+        let mut anim_active = false;
         loop {
-            let r = w32::GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0);
-            if r <= 0 {
+            let mut quit = false;
+            // 一批输入/交互消息处理完后穿插一帧动画绘制：
+            // 既不让持续鼠标消息把 WM_PAINT 饿死（心电图停住），
+            // 也不让动画帧反过来长期抢占输入消息（界面无响应）。
+            for _ in 0..8 {
+                let mut m: MSG = std::mem::zeroed();
+                if w32::PeekMessageW(&mut m, HWND(std::ptr::null_mut()), 0, 0, w32::PM_REMOVE) == 0 {
+                    break;
+                }
+                if m.message == w32::WM_QUIT {
+                    quit = true;
+                    break;
+                }
+                if !ui::intercept_edit_key(&m) {
+                    w32::TranslateMessage(&m);
+                    w32::DispatchMessageW(&m);
+                }
+                shell::paint_anim_frame_if_due(&mut last_frame, &mut anim_active);
+            }
+            if quit {
                 break;
             }
-            if ui::intercept_edit_key(&msg) {
-                continue;
-            }
-            w32::TranslateMessage(&msg);
-            w32::DispatchMessageW(&msg);
+            shell::paint_anim_frame_if_due(&mut last_frame, &mut anim_active);
+            mainwin::ecg_tick_if_due(&mut last_ecg);
+            let wait_ms = shell::anim_wait_timeout_ms(&last_frame, anim_active)
+                .min(mainwin::ecg_wait_timeout_ms(&last_ecg));
+            w32::MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait_ms, w32::QS_ALLINPUT);
         }
         // 退出收尾
         quit_flag::set();
         elevation::notify_shutdown();
-        if !msg.hwnd.0.is_null() {
-            let _ = msg.hwnd;
-        }
         let _ = std::mem::size_of::<HANDLE>();
     }
 }

@@ -4,9 +4,18 @@ use crate::config::{config_directory, AppEntry};
 use crate::w32;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::sync::Mutex;
 use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::Foundation::FILETIME;
+
+// 进程追踪文件的所有读改写都经过同一把进程内互斥锁，避免 UI / 刷新 / 后台线程交叉操作
+static TRACKER_LOCK: Mutex<()> = Mutex::new(());
+const MAX_TRACK_RECORDS: usize = 1024;
+
+fn lock_tracker() -> std::sync::MutexGuard<'static, ()> {
+    TRACKER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone, Debug)]
 struct Record {
@@ -86,6 +95,23 @@ fn append_records(records: &[Record]) {
     }
 }
 
+fn write_records(records: &[Record]) {
+    let _ = fs::create_dir_all(config_directory());
+    let mut text = String::new();
+    for r in records {
+        text.push_str(&format!("{}\t{}\t{}\t{}\n", clean_field(&r.key), r.pid, r.created, clean_field(&r.exe)));
+    }
+    let path = tracker_file();
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, text.as_bytes()).is_ok() {
+        if fs::rename(&tmp, &path).is_ok() {
+            return;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    let _ = fs::write(&path, text.as_bytes());
+}
+
 fn exe_name(pid: u32) -> String {
     match crate::core::process_image_path(pid) {
         crate::core::ImagePath::Path(p) => crate::util::file_name(&p).to_lowercase(),
@@ -116,61 +142,74 @@ fn record_alive(rec: &Record, snap_names: &HashMap<u32, String>) -> bool {
     }
 }
 
-/// 读取所有仍存活的追踪记录，按条目 key 分组。
+/// 读取所有仍存活的追踪记录，按条目 key 分组；同时顺手清理死进程记录，防止文件只增不减。
 pub fn load_live_map() -> HashMap<String, Vec<u32>> {
+    let snap = crate::core::process_snapshot();
+    let snap_names: HashMap<u32, String> = snap.iter().map(|p| (p.pid, p.exe.clone())).collect();
+    let _guard = lock_tracker();
     let raw = read_raw();
     if raw.is_empty() {
         return HashMap::new();
     }
-    let snap = crate::core::process_snapshot();
-    let snap_names: HashMap<u32, String> = snap.iter().map(|p| (p.pid, p.exe.clone())).collect();
+    let total = raw.len();
+    let mut alive_records: Vec<Record> = Vec::with_capacity(total);
     let mut out: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut seen: HashSet<(String, u32)> = HashSet::new();
     for rec in raw {
         if !record_alive(&rec, &snap_names) {
             continue;
         }
-        let list = out.entry(rec.key).or_default();
-        if !list.contains(&rec.pid) {
+        if seen.insert((rec.key.clone(), rec.pid)) {
+            let list = out.entry(rec.key.clone()).or_default();
             list.push(rec.pid);
         }
+        alive_records.push(rec);
+    }
+    if alive_records.len() != total || total > MAX_TRACK_RECORDS {
+        write_records(&alive_records);
     }
     out
 }
 
 pub fn live_pids_for_key(key: &str) -> Vec<u32> {
-    let raw = read_raw();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let snap = crate::core::process_snapshot();
-    let snap_names: HashMap<u32, String> = snap.iter().map(|p| (p.pid, p.exe.clone())).collect();
-    let mut out = Vec::new();
-    for rec in raw {
-        if rec.key != key || !record_alive(&rec, &snap_names) {
+    load_live_map().get(key).cloned().unwrap_or_default()
+}
+
+/// 批量记录由本软件拉起的进程（若已记录则跳过），一次文件读写完成多个 PID。
+pub fn record_pids(key: &str, pids: &[u32]) {
+    let me = crate::core::self_pid();
+    let mut candidates = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid == me {
             continue;
         }
-        if !out.contains(&rec.pid) {
-            out.push(rec.pid);
+        let created = creation_time(pid).unwrap_or(0);
+        let exe = exe_name(pid);
+        if created == 0 && exe.is_empty() {
+            continue;
+        }
+        candidates.push(Record { key: key.to_string(), pid, created, exe });
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let _guard = lock_tracker();
+    let raw = read_raw();
+    let mut add = Vec::new();
+    for rec in candidates {
+        let dup = raw.iter().chain(add.iter()).any(|r| r.key == rec.key && r.pid == rec.pid && (r.created == rec.created || rec.created == 0));
+        if !dup {
+            add.push(rec);
         }
     }
-    out
+    if !add.is_empty() {
+        append_records(&add);
+    }
 }
 
 /// 记录一个由本软件拉起的进程（若已记录则跳过）。
 pub fn record_pid(key: &str, pid: u32) {
-    if pid == 0 || pid == crate::core::self_pid() {
-        return;
-    }
-    let created = creation_time(pid).unwrap_or(0);
-    let exe = exe_name(pid);
-    if created == 0 && exe.is_empty() {
-        return;
-    }
-    let raw = read_raw();
-    if raw.iter().any(|r| r.key == key && r.pid == pid && (r.created == created || created == 0)) {
-        return;
-    }
-    append_records(&[Record { key: key.to_string(), pid, created, exe }]);
+    record_pids(key, &[pid]);
 }
 
 /// 记录 roots 及当前快照中它们的全部子孙进程。
@@ -180,11 +219,11 @@ pub fn record_tree(key: &str, roots: &[u32]) {
     }
     let mut pids: Vec<u32> = roots.to_vec();
     pids.extend(crate::core::find_descendant_pids(roots));
-    let mut known: HashSet<u32> = raw_existing_pids(key);
     let me = crate::core::self_pid();
-    let mut new_records = Vec::new();
+    let mut candidates = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
     for pid in pids {
-        if pid == 0 || pid == me || known.contains(&pid) {
+        if pid == 0 || pid == me || !seen.insert(pid) {
             continue;
         }
         let created = creation_time(pid).unwrap_or(0);
@@ -192,33 +231,25 @@ pub fn record_tree(key: &str, roots: &[u32]) {
         if created == 0 && exe.is_empty() {
             continue;
         }
-        known.insert(pid);
-        new_records.push(Record { key: key.to_string(), pid, created, exe });
+        candidates.push(Record { key: key.to_string(), pid, created, exe });
     }
-    append_records(&new_records);
-}
-
-fn raw_existing_pids(key: &str) -> HashSet<u32> {
-    read_raw().into_iter().filter(|r| r.key == key).map(|r| r.pid).collect()
+    if candidates.is_empty() {
+        return;
+    }
+    let _guard = lock_tracker();
+    let raw = read_raw();
+    let known: HashSet<u32> = raw.iter().filter(|r| r.key == key).map(|r| r.pid).collect();
+    let add: Vec<Record> = candidates.into_iter().filter(|r| !known.contains(&r.pid)).collect();
+    append_records(&add);
 }
 
 /// 关闭成功后清除该条目的追踪记录。
 pub fn clear_key(key: &str) {
+    let _guard = lock_tracker();
     let raw = read_raw();
     if raw.is_empty() {
         return;
     }
-    let mut text = String::new();
-    for r in raw {
-        if r.key == key {
-            continue;
-        }
-        text.push_str(&format!("{}\t{}\t{}\t{}\n", clean_field(&r.key), r.pid, r.created, clean_field(&r.exe)));
-    }
-    let path = tracker_file();
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, text.as_bytes()).is_ok() {
-        let _ = fs::rename(tmp, path);
-    }
+    let kept: Vec<Record> = raw.into_iter().filter(|r| r.key != key).collect();
+    write_records(&kept);
 }
-

@@ -37,6 +37,8 @@ pub struct AppSettings {
     pub hotkeys_enabled: bool,
     pub reduce_motion: bool,
     pub high_contrast: bool,
+    /// 性能模式：开启后使用 GPU 硬件加速渲染界面；关闭后用 CPU 软件渲染（WARP）
+    pub performance_mode: bool,
     pub close_behavior_chosen: bool,
     /// 托盘气泡通知
     pub tray_balloons: bool,
@@ -46,6 +48,9 @@ pub struct AppSettings {
     pub debug_mode: bool,
     /// 确认强制关闭：关闭应用等待 2.5 秒仍未退出且仍有可见窗口时先弹窗确认；关闭后直接强制结束
     pub confirm_force_close: bool,
+    /// 上次关闭时主窗口的逻辑尺寸（DIP，0 表示使用默认 880×680）
+    pub window_width: i32,
+    pub window_height: i32,
 }
 
 pub const DEFAULT_THEME_COLOR: &str = "#2563EB";
@@ -70,11 +75,14 @@ impl Default for AppSettings {
             hotkeys_enabled: true,
             reduce_motion: false,
             high_contrast: false,
+            performance_mode: false,
             close_behavior_chosen: false,
             tray_balloons: true,
             trim_periodic: false,
             debug_mode: false,
             confirm_force_close: true,
+            window_width: 0,
+            window_height: 0,
         }
     }
 }
@@ -122,11 +130,10 @@ pub fn config_directory() -> PathBuf {
     let old_dir = PathBuf::from(&base).join("OneClickApps");
     if !new_dir.exists() && old_dir.exists() {
         // 优先直接改名（同一卷内最快且不会留下两份）；失败时逐文件复制到新目录，并保留旧目录作为备份
-        if fs::rename(&old_dir, &new_dir).is_err() {
-            if fs::create_dir_all(&new_dir).is_ok() {
+        if fs::rename(&old_dir, &new_dir).is_err()
+            && fs::create_dir_all(&new_dir).is_ok() {
                 let _ = copy_dir_recursive(&old_dir, &new_dir);
             }
-        }
     }
     new_dir
 }
@@ -243,9 +250,11 @@ fn parse_config(root: &Node) -> AppConfig {
     }
     if let Some(wss) = root.child("Workspaces") {
         for c in &wss.children {
-            let mut ws = WorkspaceConfig::default();
-            ws.id = c.text_of("Id").trim().to_string();
-            ws.name = c.text_of("Name");
+            let mut ws = WorkspaceConfig {
+                id: c.text_of("Id").trim().to_string(),
+                name: c.text_of("Name"),
+                apps: Vec::new(),
+            };
             if let Some(apps) = c.child("Apps") {
                 ws.apps = parse_entry_list(Some(apps));
             }
@@ -253,14 +262,16 @@ fn parse_config(root: &Node) -> AppConfig {
         }
     }
     if let Some(s) = root.child("Settings") {
-        let mut st = AppSettings::default();
-        st.background = s.bool_of("Background");
-        st.auto_start = s.bool_of("AutoStart");
-        st.silent_launch = s.bool_of("SilentLaunch");
-        st.game_mode = s.bool_of("GameMode");
-        st.game_scan_directory = s.text_of("GameScanDirectory");
-        st.workspace_mode = s.bool_of("WorkspaceMode");
-        st.active_workspace_id = s.text_of("ActiveWorkspaceId");
+        let mut st = AppSettings {
+            background: s.bool_of("Background"),
+            auto_start: s.bool_of("AutoStart"),
+            silent_launch: s.bool_of("SilentLaunch"),
+            game_mode: s.bool_of("GameMode"),
+            game_scan_directory: s.text_of("GameScanDirectory"),
+            workspace_mode: s.bool_of("WorkspaceMode"),
+            active_workspace_id: s.text_of("ActiveWorkspaceId"),
+            ..AppSettings::default()
+        };
         let tc = s.text_of("ThemeColor");
         if !tc.trim().is_empty() {
             st.theme_color = tc.trim().to_string();
@@ -280,12 +291,16 @@ fn parse_config(root: &Node) -> AppConfig {
         st.hotkeys_enabled = s.child("HotkeysEnabled").map(|_| s.bool_of("HotkeysEnabled")).unwrap_or(true);
         st.reduce_motion = s.bool_of("ReduceMotion");
         st.high_contrast = s.bool_of("HighContrast");
+        // 旧配置没有 PerformanceMode 字段时默认关闭（CPU 软件渲染）
+        st.performance_mode = s.child("PerformanceMode").map(|_| s.bool_of("PerformanceMode")).unwrap_or(false);
         // 旧配置没有该字段时视为“尚未询问过关闭行为”，首次点击关闭按钮会弹出选择
         st.close_behavior_chosen = s.child("CloseBehaviorChosen").map(|_| s.bool_of("CloseBehaviorChosen")).unwrap_or(false);
         st.tray_balloons = s.child("TrayBalloons").map(|_| s.bool_of("TrayBalloons")).unwrap_or(true);
         st.trim_periodic = s.child("TrimPeriodic").map(|_| s.bool_of("TrimPeriodic")).unwrap_or(false);
         st.debug_mode = s.child("DebugMode").map(|_| s.bool_of("DebugMode")).unwrap_or(false);
         st.confirm_force_close = s.child("ConfirmForceClose").map(|_| s.bool_of("ConfirmForceClose")).unwrap_or(true);
+        st.window_width = s.int_of("WindowWidth").unwrap_or(0).clamp(0, 10000);
+        st.window_height = s.int_of("WindowHeight").unwrap_or(0).clamp(0, 10000);
         cfg.settings = st;
     }
     cfg
@@ -368,11 +383,16 @@ pub fn serialize_config(cfg: &AppConfig) -> String {
     out.push_str(&format!("    <HotkeysEnabled>{}</HotkeysEnabled>\n", if s.hotkeys_enabled { "true" } else { "false" }));
     out.push_str(&format!("    <ReduceMotion>{}</ReduceMotion>\n", if s.reduce_motion { "true" } else { "false" }));
     out.push_str(&format!("    <HighContrast>{}</HighContrast>\n", if s.high_contrast { "true" } else { "false" }));
+    out.push_str(&format!("    <PerformanceMode>{}</PerformanceMode>\n", if s.performance_mode { "true" } else { "false" }));
     out.push_str(&format!("    <CloseBehaviorChosen>{}</CloseBehaviorChosen>\n", if s.close_behavior_chosen { "true" } else { "false" }));
     out.push_str(&format!("    <TrayBalloons>{}</TrayBalloons>\n", if s.tray_balloons { "true" } else { "false" }));
     out.push_str(&format!("    <TrimPeriodic>{}</TrimPeriodic>\n", if s.trim_periodic { "true" } else { "false" }));
     out.push_str(&format!("    <DebugMode>{}</DebugMode>\n", if s.debug_mode { "true" } else { "false" }));
     out.push_str(&format!("    <ConfirmForceClose>{}</ConfirmForceClose>\n", if s.confirm_force_close { "true" } else { "false" }));
+    if s.window_width > 0 && s.window_height > 0 {
+        out.push_str(&format!("    <WindowWidth>{}</WindowWidth>\n", s.window_width));
+        out.push_str(&format!("    <WindowHeight>{}</WindowHeight>\n", s.window_height));
+    }
     out.push_str("  </Settings>\n");
     out.push_str("</OneClickApps>\n");
     out
@@ -586,7 +606,7 @@ pub fn normalize_config(mut cfg: AppConfig, _loaded: bool) -> AppConfig {
             valid_games.push(e);
         }
     }
-    for mut e in legacy_games {
+    for e in legacy_games {
         let key = e.executable_path.trim_end_matches('\\').to_lowercase();
         if !seen_games.contains(&key) {
             seen_games.push(key);
@@ -668,10 +688,11 @@ pub fn normalize_config(mut cfg: AppConfig, _loaded: bool) -> AppConfig {
         ws_changed = true;
     }
     if cfg.settings.workspace_mode && cfg.workspaces.is_empty() {
-        let mut ws = WorkspaceConfig::default();
-        ws.id = guid_new();
-        ws.name = l10n::t("默认分组");
-        ws.apps = cfg.apps.iter().map(clone_entry).collect();
+        let ws = WorkspaceConfig {
+            id: guid_new(),
+            name: l10n::t("默认分组"),
+            apps: cfg.apps.iter().map(clone_entry).collect(),
+        };
         cfg.settings.active_workspace_id = ws.id.clone();
         cfg.workspaces.push(ws);
         ws_changed = true;
@@ -690,4 +711,62 @@ pub fn normalize_config(mut cfg: AppConfig, _loaded: bool) -> AppConfig {
         let _ = save_config(&cfg);
     }
     cfg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry() -> AppEntry {
+        AppEntry {
+            id: "id-1".into(),
+            name: "测试应用".into(),
+            executable_path: "C:\\Tools\\Demo.exe".into(),
+            arguments: "--flag".into(),
+            working_directory: "C:\\Tools".into(),
+            shortcut_path: String::new(),
+            silent_launch: true,
+            tray_on_silent: true,
+            is_game: false,
+            auto_restart: true,
+        }
+    }
+
+    #[test]
+    fn config_roundtrips_through_xml() {
+        let mut cfg = AppConfig::default();
+        cfg.apps.push(sample_entry());
+        cfg.settings.background = true;
+        cfg.settings.theme_color = "#3B82F6".into();
+        cfg.settings.language = "en".into();
+        cfg.settings.performance_mode = true;
+        cfg.settings.high_contrast = true;
+        let xml = serialize_config(&cfg);
+        let root = parse_xml(&xml).expect("valid xml");
+        let parsed = parse_config(&root);
+        assert_eq!(parsed.apps.len(), 1);
+        assert_eq!(parsed.apps[0].name, "测试应用");
+        assert_eq!(parsed.apps[0].executable_path, "C:\\Tools\\Demo.exe");
+        assert!(parsed.apps[0].silent_launch);
+        assert!(parsed.apps[0].tray_on_silent);
+        assert!(parsed.apps[0].auto_restart);
+        assert!(parsed.settings.background);
+        assert_eq!(parsed.settings.theme_color, "#3B82F6");
+        assert_eq!(parsed.settings.language, "en");
+        assert!(parsed.settings.performance_mode);
+        assert!(parsed.settings.high_contrast);
+    }
+
+    #[test]
+    fn legacy_config_fields_use_safe_defaults() {
+        let xml = "<OneClickApps><Settings><Background>true</Background></Settings></OneClickApps>";
+        let root = parse_xml(xml).expect("valid xml");
+        let cfg = parse_config(&root);
+        assert!(cfg.settings.background);
+        assert!(cfg.settings.hotkeys_enabled); // 旧配置默认开启热键
+        assert!(!cfg.settings.performance_mode); // 旧配置默认关闭性能模式
+        assert!(!cfg.settings.close_behavior_chosen);
+        assert!(!cfg.settings.reduce_motion);
+        assert!(!cfg.settings.high_contrast);
+    }
 }

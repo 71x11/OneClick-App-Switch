@@ -51,9 +51,9 @@ impl TaskDef {
             TaskKind::Every { minutes } => crate::l10n::tf("每隔 {0} 分钟", &[minutes.to_string()]),
             TaskKind::When { running, proc_key } => {
                 if *running {
-                    crate::l10n::tf("当进程 {0} 启动时", &[proc_key.clone()])
+                    crate::l10n::tf("当进程 {0} 启动时", std::slice::from_ref(proc_key))
                 } else {
-                    crate::l10n::tf("当进程 {0} 退出时", &[proc_key.clone()])
+                    crate::l10n::tf("当进程 {0} 退出时", std::slice::from_ref(proc_key))
                 }
             }
         }
@@ -209,12 +209,11 @@ impl Engine {
         for t in self.tasks.iter_mut() {
             match &t.kind {
                 TaskKind::Daily { hour, minute } => {
-                    if now.wHour == *hour && now.wMinute == *minute {
-                        if t.last_day_key != Some(day_key) {
+                    if now.wHour == *hour && now.wMinute == *minute
+                        && t.last_day_key != Some(day_key) {
                             t.last_day_key = Some(day_key);
-                            out.push(TaskFire { action: t.action.clone(), group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("定时"), t.raw) });
+                            out.push(TaskFire { action: t.action, group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("定时"), t.raw) });
                         }
-                    }
                 }
                 TaskKind::Every { minutes } => {
                     let interval = (*minutes).max(1).saturating_mul(60_000) as i64;
@@ -222,7 +221,7 @@ impl Engine {
                         t.last_fired_ms = unix_ms;
                     } else if unix_ms - t.last_fired_ms >= interval {
                         t.last_fired_ms = unix_ms;
-                        out.push(TaskFire { action: t.action.clone(), group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("间隔任务"), t.raw) });
+                        out.push(TaskFire { action: t.action, group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("间隔任务"), t.raw) });
                     }
                 }
                 TaskKind::When { running, proc_key } => {
@@ -231,12 +230,9 @@ impl Engine {
                     let prev = t.last_proc_match;
                     t.last_proc_match = Some(matched);
                     let Some(prev) = prev else { continue };
-                    if prev != matched {
-                        if matched && *running {
-                            out.push(TaskFire { action: t.action.clone(), group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("触发任务"), t.raw) });
-                        } else if !matched && !*running {
-                            out.push(TaskFire { action: t.action.clone(), group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("触发任务"), t.raw) });
-                        }
+                    // 进程“出现”且任务要求 running，或进程“消失”且任务要求 stopped 时触发
+                    if prev != matched && matched == *running {
+                        out.push(TaskFire { action: t.action, group: t.group.clone(), desc: format!("{} {}", crate::l10n::t("触发任务"), t.raw) });
                     }
                 }
             }
@@ -286,12 +282,13 @@ fn parse_line(line: &str) -> Option<(TaskKind, TaskAction, Option<String>)> {
         if toks.len() < 3 {
             return None;
         }
-        let mut n: u64 = toks[1].parse().ok()?;
         // 支持 every 120 ... 或 every 2h ...
-        if toks[1].to_lowercase().ends_with('h') {
-            let v: u64 = toks[1][..toks[1].len() - 1].parse().ok()?;
-            n = v.saturating_mul(60);
-        }
+        let period = toks[1].to_lowercase();
+        let n: u64 = if let Some(hours) = period.strip_suffix('h') {
+            hours.parse::<u64>().ok()?.saturating_mul(60)
+        } else {
+            period.parse::<u64>().ok()?
+        };
         if n == 0 {
             return None;
         }
@@ -323,4 +320,89 @@ pub fn current_unix_ms() -> i64 {
 
 fn _unused() {
     let _ = config::config_directory();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_task_line_forms() {
+        let t = parse_one("08:30 open 工作").expect("daily");
+        assert!(matches!(t.kind, TaskKind::Daily { hour: 8, minute: 30 }));
+        assert_eq!(t.action, TaskAction::Open);
+        assert_eq!(t.group.as_deref(), Some("工作"));
+
+        let t = parse_one("every 2h close").expect("every hours");
+        assert!(matches!(t.kind, TaskKind::Every { minutes: 120 }));
+
+        let t = parse_one("every 5 start 游戏组").expect("every minutes");
+        assert!(matches!(t.kind, TaskKind::Every { minutes: 5 }));
+        assert_eq!(t.action, TaskAction::Open);
+        assert_eq!(t.group.as_deref(), Some("游戏组"));
+
+        let t = parse_one("when running game.exe open 游戏").expect("when running");
+        assert!(matches!(&t.kind, TaskKind::When { running: true, proc_key } if proc_key == "game.exe"));
+        assert_eq!(t.action, TaskAction::Open);
+
+        let t = parse_one("when stopped helper close").expect("when stopped");
+        assert!(matches!(&t.kind, TaskKind::When { running: false, proc_key } if proc_key == "helper"));
+        assert_eq!(t.action, TaskAction::Close);
+    }
+
+    #[test]
+    fn rejects_invalid_task_lines() {
+        for bad in ["", "25:00 open", "08:60 open", "08:30 dance", "every 0 open", "every 5", "when maybe x open", "when running x"] {
+            assert!(parse_one(bad).is_none(), "should reject: {}", bad);
+        }
+    }
+
+    #[test]
+    fn daily_task_fires_once_per_day_even_when_busy_ticks_continue() {
+        let mut e = Engine::new();
+        e.tasks.push(Task {
+            kind: TaskKind::Daily { hour: 8, minute: 30 },
+            action: TaskAction::Open,
+            group: None,
+            raw: "08:30 open".into(),
+            last_day_key: None,
+            last_fired_ms: 0,
+            last_proc_match: None,
+        });
+        let mut now = w32::SYSTEMTIME::default();
+        now.wYear = 2026;
+        now.wMonth = 12;
+        now.wDay = 29;
+        now.wHour = 8;
+        now.wMinute = 30;
+        let first = e.poll(&now, 0, 0, None);
+        assert_eq!(first.len(), 1);
+        assert!(e.poll(&now, 5_000, 5_000, None).is_empty());
+        assert!(e.poll(&now, 10_000, 10_000, None).is_empty());
+        now.wMinute = 31;
+        assert!(e.poll(&now, 60_000, 60_000, None).is_empty());
+    }
+
+    #[test]
+    fn when_task_only_evaluates_with_process_snapshot() {
+        let mut e = Engine::new();
+        e.tasks.push(Task {
+            kind: TaskKind::When { running: true, proc_key: "game.exe".into() },
+            action: TaskAction::Open,
+            group: Some("游戏".into()),
+            raw: "when running game.exe open 游戏".into(),
+            last_day_key: None,
+            last_fired_ms: 0,
+            last_proc_match: None,
+        });
+        let now = w32::SYSTEMTIME::default();
+        let none = vec![core::ProcInfo { pid: 10, ppid: 1, exe: "explorer.exe".into() }];
+        let yes = vec![core::ProcInfo { pid: 20, ppid: 1, exe: "game.exe".into() }];
+        assert!(e.poll(&now, 0, 0, None).is_empty()); // 无快照时不触发也不改状态
+        assert!(e.poll(&now, 0, 0, Some(&none)).is_empty()); // 建立基线
+        assert_eq!(e.poll(&now, 0, 0, Some(&yes)).len(), 1); // 出现触发一次
+        assert!(e.poll(&now, 0, 0, Some(&yes)).is_empty()); // 持续运行不重复触发
+        assert!(e.poll(&now, 0, 0, None).is_empty()); // 无快照保持原状态
+        assert_eq!(e.tasks[0].last_proc_match, Some(true));
+    }
 }

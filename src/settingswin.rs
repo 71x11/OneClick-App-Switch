@@ -1,6 +1,7 @@
 // 设置窗口：主题色、皮肤与透明度、语言、关闭行为与开机启动
 #![allow(dead_code)]
 use crate::config::AppSettings;
+use crate::dialog;
 use crate::gfx::{HAlign, Rect, VAlign};
 use crate::l10n::{self, t, tf};
 use crate::mainwin;
@@ -35,7 +36,7 @@ extern "system" {
 }
 
 thread_local! {
-    static CUSTOM_COLORS: RefCell<[u32; 16]> = RefCell::new([0; 16]);
+    static CUSTOM_COLORS: RefCell<[u32; 16]> = const { RefCell::new([0; 16]) };
 }
 
 struct Status {
@@ -83,7 +84,7 @@ struct SettingsState {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<SettingsState>> = RefCell::new(None);
+    static STATE: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
 }
 
 pub fn open(owner: HWND) -> Result<HWND, String> {
@@ -152,7 +153,8 @@ fn with_state<R>(f: impl FnOnce(&mut SettingsState) -> R) -> Option<R> {
 
 fn ease_out_back(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
-    let c1 = 1.70158;
+    // 比标准回弹更克制，弹一下立刻收稳，避免突兀的过冲
+    let c1 = 1.25;
     let c3 = c1 + 1.0;
     1.0 + c3 * (p - 1.0).powi(3) + c1 * (p - 1.0).powi(2)
 }
@@ -196,7 +198,7 @@ impl SettingsState {
         let area = Rect::new(card_x + 0.0, area_top, (w - 10.0 - card_x).max(100.0), (footer_top - 10.0 - area_top).max(60.0));
 
         // 主题卡片
-        let tw = t("主题色");
+        let _tw = t("主题色");
         let tdesc = t("选中项、主要按钮、开关和强调文字使用的颜色");
         let pill_w = self.ui.text_w(&self.theme_pill_text(), 12.0, 600) + 20.0;
         let tleft_w = iw - pill_w - 8.0;
@@ -229,6 +231,12 @@ impl SettingsState {
         let a1 = self.general_row_h(&t("关闭界面入场、按钮悬停呼吸、按下缩放、平滑滚动与提示淡入淡出动画"), row_inner);
         let a2 = self.general_row_h(&t("关闭半透明与背景光晕，使用纯白不透明背景和更深的边框，提高文字与控件辨识度"), row_inner);
         let h_a11y = 14.0 + ah_h + 9.0 + a1 + 9.0 + a2 + 16.0;
+
+        // 性能卡片
+        let pdesc = t("性能模式开启后使用显卡 GPU 硬件加速渲染界面，动画与滚动更流畅；关闭后使用 CPU 软件渲染以降低显卡占用。切换后会自动重启程序");
+        let ph_h = self.ui.line_h(15.0, 700) + 6.0 + self.desc_h(&pdesc, 12.0, 400, iw);
+        let p1 = self.general_row_h(&self.perf_mode_desc(), row_inner);
+        let h_perf = 14.0 + ph_h + 9.0 + p1 + 16.0;
 
         // 语言卡片
         let ldesc = t("选择界面显示语言；默认跟随 Windows 显示语言，切换后会自动重启程序");
@@ -274,7 +282,7 @@ impl SettingsState {
         let ust_h = self.desc_h(&status_for_measure, 12.0, 600, iw).max(self.ui.line_h(12.0, 600));
         let h_update = 14.0 + uh_h + 10.0 + ust_h + 10.0 + 38.0 + 16.0;
 
-        let total = h_theme + 12.0 + h_skin + 12.0 + h_a11y + 12.0 + h_lang + 12.0 + h_general + 12.0 + h_tasks + 12.0 + h_diag + 12.0 + h_debug + 12.0 + h_backup + 12.0 + h_update + 12.0 + 8.0;
+        let total = h_theme + 12.0 + h_skin + 12.0 + h_a11y + 12.0 + h_perf + 12.0 + h_lang + 12.0 + h_general + 12.0 + h_tasks + 12.0 + h_diag + 12.0 + h_debug + 12.0 + h_backup + 12.0 + h_update + 12.0 + 8.0;
         Metrics { area, card_x, card_w, total }
     }
 
@@ -317,6 +325,18 @@ impl SettingsState {
             t("登录 Windows 后自动启动本程序，并直接藏到右下角系统托盘")
         } else {
             t("登录 Windows 后自动启动本程序")
+        }
+    }
+
+    fn perf_mode_desc(&self) -> String {
+        if self.settings.performance_mode {
+            if crate::gfx::is_hardware_renderer() {
+                t("当前状态：GPU 硬件渲染（Direct3D 硬件加速）")
+            } else {
+                t("当前状态：未检测到可用的 GPU，已回退到 CPU 软件渲染")
+            }
+        } else {
+            t("当前状态：CPU 软件渲染（WARP），更省显卡资源")
         }
     }
 
@@ -416,6 +436,16 @@ impl SettingsState {
             t("已关闭“高对比度”")
         };
         self.show_footer(&msg, false);
+    }
+
+    fn click_perf(&mut self, want: bool) {
+        if self.settings.performance_mode == want {
+            return;
+        }
+        self.settings.performance_mode = want;
+        mainwin::apply_performance_mode_from_settings(want);
+        self.show_footer(&t("性能模式设置已保存，正在重启程序…"), false);
+        shell::invalidate(self.hwnd);
     }
 
     fn select_theme(&mut self, idx: usize) {
@@ -616,13 +646,20 @@ impl SettingsState {
         let Some(path) = files.into_iter().next() else {
             return;
         };
-        let confirm = shell::message_box(
+        let confirm = dialog::message(
             self.hwnd,
-            &format!("{}", t("导入配置会覆盖当前的应用列表与设置，并自动重启程序。是否继续？")),
             &t("导入配置"),
-            w32::MB_YESNO | w32::MB_ICONQUESTION,
+            &t("导入配置会覆盖当前的应用列表与设置，并自动重启程序。是否继续？"),
+            dialog::MsgKind::Question,
+            vec![
+                dialog::MsgButton { label: t("取消"), kind: BtnKind::Secondary, result: w32::IDCANCEL },
+                dialog::MsgButton { label: t("继续导入"), kind: BtnKind::Primary, result: w32::IDYES },
+            ],
+            1,
+            w32::IDCANCEL,
         );
         if confirm != w32::IDYES {
+            dialog::restore_focus(self.hwnd);
             return;
         }
         match mainwin::import_config_and_restart(&path) {
@@ -630,6 +667,7 @@ impl SettingsState {
                 self.show_footer(&t("配置已导入，正在重启程序…"), false);
             }
             Err(e) => {
+                dialog::restore_focus(self.hwnd);
                 let msg = format!("{}{}", t("导入配置失败："), if e.is_empty() { t("未知错误") } else { e });
                 self.show_footer(&msg, true);
             }
@@ -708,7 +746,7 @@ impl SettingsState {
 
         let root_x = 22.0;
         let root_w = w - 44.0;
-        let mut y = shell::CAPTION_H + 18.0;
+        let y = shell::CAPTION_H + 18.0;
 
         // ---- 头部 ----
         let hy = entrance;
@@ -725,8 +763,6 @@ impl SettingsState {
             self.ui.gfx.stroke_round_rect(badge, 11.0, theme.accent_soft_border, 1.0);
             self.ui.gfx.draw_text_in(badge, &badge_txt, 11.5, 600, theme.accent_text, HAlign::Center, VAlign::Center, false, false);
         }
-        y += 54.0 + 16.0 - hy;
-
         let m = self.metrics(w, h);
         let area = m.area;
         let sid = ui::wid(ROW_SCROLL_ID);
@@ -777,7 +813,7 @@ impl SettingsState {
                     if !self.ui.reduce_motion {
                         if let Some((pi, at)) = self.pop_swatch {
                             if pi == i {
-                                let p = ((now.saturating_sub(at)) as f32 / 240.0).clamp(0.0, 1.0);
+                                let p = ((now.saturating_sub(at)) as f32 / 260.0).clamp(0.0, 1.0);
                                 pop = 0.82 + 0.18 * ease_out_back(p);
                                 if p < 1.0 {
                                     self.ui.animating = true;
@@ -790,15 +826,22 @@ impl SettingsState {
                         self.ui.gfx.push_scale_about(cell.cx(), cell.cy(), sc);
                     }
                     let selected = self.settings.theme_color.eq_ignore_ascii_case(hex);
+                    let sel_amt = if reduce {
+                        if selected { 1.0 } else { 0.0 }
+                    } else {
+                        self.ui.anim_to(id ^ 0x5151_A11A, if selected { 1.0 } else { 0.0 }, 0.065)
+                    };
                     let c = theme::parse_color(hex, theme.accent);
-                    // 外环
+                    // 外环与勾选标记随选中状态平滑淡入
                     let ring = Rect::new(cell.x + 1.5, cell.y + 1.5, 33.0, 33.0);
                     self.ui.gfx.fill_circle(ring.cx(), ring.cy(), 16.5, theme::WHITE);
-                    self.ui.gfx.stroke_circle(ring.cx(), ring.cy(), 16.5, if selected { theme::TEXT_PRIMARY } else { theme::transparent() }, 2.0);
+                    if sel_amt > 0.01 {
+                        self.ui.gfx.stroke_circle(ring.cx(), ring.cy(), 16.5, theme::with_a(theme::TEXT_PRIMARY, (255.0 * sel_amt) as u8), 2.0);
+                    }
                     let dot = Rect::new(cell.x + 5.5, cell.y + 5.5, 25.0, 25.0);
                     self.ui.gfx.fill_circle(dot.cx(), dot.cy(), 12.5, c);
-                    if selected {
-                        self.ui.gfx.draw_glyph(dot, '\u{E73E}', 10.0, theme::WHITE);
+                    if sel_amt > 0.01 {
+                        self.ui.gfx.draw_glyph(dot, '\u{E73E}', 10.0, theme::with_a(theme::WHITE, (255.0 * sel_amt) as u8));
                     }
                     if (sc - 1.0).abs() > 0.001 {
                         self.ui.gfx.pop_transform();
@@ -864,12 +907,17 @@ impl SettingsState {
                     let sc_rect = Rect::new(cx0, gy, col_w, row_h);
                     let id = ui::wid(if is_ac { "skin_acrylic" } else { "skin_default" });
                     let (hovered, clicked, _pressed) = self.ui.hit_press(id, sc_rect);
-                    let s = if hovered { self.ui.anim_to(id, 1.015, 0.05) } else { self.ui.anim_to(id, 1.0, 0.05) };
+                    let s = if hovered { self.ui.anim_to(id, 1.015, 0.07) } else { self.ui.anim_to(id, 1.0, 0.07) };
                     if (s - 1.0).abs() > 0.001 {
                         self.ui.gfx.push_scale_about(sc_rect.cx(), sc_rect.cy(), s);
                     }
+                    let sel_amt = if reduce {
+                        if sel { 1.0 } else { 0.0 }
+                    } else {
+                        self.ui.anim_to(id ^ 0xA1A1_5E1E, if sel { 1.0 } else { 0.0 }, 0.07)
+                    };
                     self.ui.gfx.fill_round_rect(sc_rect, 16.0, theme.card);
-                    self.ui.gfx.stroke_round_rect(sc_rect, 16.0, if sel { theme.accent } else { theme.card_border }, 2.0);
+                    self.ui.gfx.stroke_round_rect(sc_rect, 16.0, theme::blend(theme.accent, theme.card_border, sel_amt), 1.0 + 1.0 * sel_amt);
                     // 预览
                     let pv = Rect::new(sc_rect.x + 12.0, sc_rect.y + 12.0, col_w - 24.0, 70.0);
                     self.ui.gfx.push_clip(pv);
@@ -907,7 +955,7 @@ impl SettingsState {
                         let mut pop = 1.0f32;
                         if !self.ui.reduce_motion {
                             if let Some(at) = self.pop_skin {
-                                let p = ((now.saturating_sub(at)) as f32 / 240.0).clamp(0.0, 1.0);
+                                let p = ((now.saturating_sub(at)) as f32 / 260.0).clamp(0.0, 1.0);
                                 pop = 0.82 + 0.18 * ease_out_back(p);
                                 if p < 1.0 {
                                     self.ui.animating = true;
@@ -938,8 +986,8 @@ impl SettingsState {
                     if !self.ui.reduce_motion {
                         if let Some(at) = self.panel_anim_at {
                             let el = now.saturating_sub(at) as f32;
-                            let p = ((el - 240.0) / 240.0).clamp(0.0, 1.0);
-                            alpha = p;
+                            let p = ((el - 200.0) / 220.0).clamp(0.0, 1.0);
+                            alpha = ui::ease_out_quart(p);
                             if p < 1.0 {
                                 self.ui.animating = true;
                             }
@@ -1029,6 +1077,49 @@ impl SettingsState {
                         self.click_aux(k == 0, v);
                     }
                     ry += rh + 9.0;
+                }
+            }
+            cy += card_h + 12.0 - dy;
+        }
+
+        // ===== 性能卡片 =====
+        let dy = entrance;
+        cy += dy;
+        {
+            let title_p = t("性能");
+            let pdesc = t("性能模式开启后使用显卡 GPU 硬件加速渲染界面，动画与滚动更流畅；关闭后使用 CPU 软件渲染以降低显卡占用。切换后会自动重启程序");
+            let desc_h = self.desc_h(&pdesc, 12.0, 400, iw);
+            let ph_h = lh15 + 6.0 + desc_h;
+            let row_inner = iw - 22.0;
+            let pd = self.perf_mode_desc();
+            let r1 = self.general_row_h(&pd, row_inner);
+            let card_h = 14.0 + ph_h + 9.0 + r1 + 16.0;
+            if cy < area.bottom() + 20.0 && cy + card_h > area.y - 20.0 {
+                self.ui.card(&theme, Rect::new(card_x, cy, cw, card_h), 20.0);
+                self.ui.gfx.draw_text_in(Rect::new(ix, cy + 14.0, iw, 22.0), &title_p, 15.0, 700, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, false);
+                self.ui.gfx.draw_text_in(Rect::new(ix, cy + 14.0 + lh15 + 6.0, iw, desc_h + 1.0), &pdesc, 12.0, 400, theme::rgb(100, 116, 139), HAlign::Left, VAlign::Top, true, false);
+                let ry = cy + 14.0 + ph_h + 9.0;
+                let glyph = if l10n::is_english() { "P" } else { "性" };
+                let ttl = t("性能模式");
+                let row = Rect::new(ix, ry, iw, r1);
+                self.ui.gfx.fill_round_rect(row, 14.0, theme.subtle);
+                self.ui.gfx.stroke_round_rect(row, 14.0, theme.subtle_border, 1.0);
+                let tile = Rect::new(row.x + 11.0, row.cy() - 19.0, 38.0, 38.0);
+                self.ui.gfx.fill_round_rect(tile, 12.0, theme.accent_soft);
+                self.ui.gfx.stroke_round_rect(tile, 12.0, theme.accent_soft_border, 1.0);
+                self.ui.gfx.draw_text_in(tile, glyph, 15.0, 700, theme.accent, HAlign::Center, VAlign::Center, false, false);
+                let text_x = tile.right() + 12.0;
+                let text_w = row.right() - 11.0 - 52.0 - 10.0 - text_x;
+                let dh = self.desc_h(&pd, 11.5, 400, text_w);
+                let th = self.ui.line_h(13.5, 600) + 3.0 + dh;
+                let ty = row.cy() - th / 2.0;
+                self.ui.gfx.draw_text_in(Rect::new(text_x, ty, text_w, 20.0), &ttl, 13.5, 600, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, false);
+                self.ui.gfx.draw_text_in(Rect::new(text_x, ty + 20.0, text_w, dh + 1.0), &pd, 11.5, 400, theme::rgb(100, 116, 139), HAlign::Left, VAlign::Top, true, false);
+                let sw_r = Rect::new(row.right() - 11.0 - 52.0, row.cy() - 16.0, 52.0, 32.0);
+                let tip = t("开启后使用 GPU 硬件加速渲染界面；关闭后使用 CPU 软件渲染。切换后会自动重启程序");
+                let id = ui::wid("sw_performance_mode");
+                if let Some(v) = self.ui.switch(&theme, id, sw_r, "", self.settings.performance_mode, SwitchKind::Row, true, Some(&tip)) {
+                    self.click_perf(v);
                 }
             }
             cy += card_h + 12.0 - dy;
@@ -1354,7 +1445,6 @@ impl SettingsState {
                     self.pending_action = Some(PendingAction::OpenUpdatePage(url));
                 }
             }
-            cy += card_h + 12.0 - dy;
         }
         self.ui.end_scroll(&theme, sid);
 
@@ -1486,6 +1576,14 @@ fn run_pending_action(hwnd: HWND, act: PendingAction) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         w32::WM_NCCALCSIZE => shell::nc_calc_size(hwnd, wp, lp),
+        w32::WM_ENTERSIZEMOVE => {
+            shell::start_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
+        w32::WM_EXITSIZEMOVE => {
+            shell::stop_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
         w32::WM_NCACTIVATE => LRESULT(1),
         w32::WM_GETMINMAXINFO => shell::min_max_info(hwnd, lp),
         w32::WM_NCHITTEST => {
@@ -1656,6 +1754,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         w32::WM_DESTROY => {
+            shell::drop_jobs_for_window(hwnd);
             STATE.with(|s| {
                 *s.borrow_mut() = None;
             });

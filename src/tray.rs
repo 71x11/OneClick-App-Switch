@@ -53,9 +53,8 @@ impl Tray {
             let wexe = to_wide(&exe);
             let n = w32::PrivateExtractIconsW(PCWSTR(wexe.as_ptr()), 0, 32, 32, &mut hicon, std::ptr::null_mut(), 1, 0);
             if n == 0 || hicon.0.is_null() {
-                hicon = w32::LoadIconW(windows::Win32::Foundation::HINSTANCE(std::ptr::null_mut()), w32::IDC_ARROW);
                 // 兜底使用系统应用程序图标
-                hicon = w32::LoadIconW(windows::Win32::Foundation::HINSTANCE(std::ptr::null_mut()), PCWSTR(32512 as usize as *const u16));
+                hicon = w32::LoadIconW(windows::Win32::Foundation::HINSTANCE(std::ptr::null_mut()), PCWSTR(32512_usize as *const u16));
             }
         }
         let mut tray = Tray { hwnd, icon: hicon, added: false, tip: String::new() };

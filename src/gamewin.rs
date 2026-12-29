@@ -7,7 +7,7 @@ use crate::l10n::{t, tf};
 use crate::mainwin;
 use crate::shell::{self, CapCmd};
 use crate::theme::{self, Theme};
-use crate::ui::{self, BtnKind, CursorKind, Ui};
+use crate::ui::{self, BtnKind, Ui};
 use crate::util;
 use crate::w32;
 use std::cell::RefCell;
@@ -49,7 +49,7 @@ struct GameState {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<GameState>> = RefCell::new(None);
+    static STATE: RefCell<Option<GameState>> = const { RefCell::new(None) };
 }
 
 pub fn open(owner: HWND) -> Result<HWND, String> {
@@ -338,7 +338,7 @@ impl GameState {
         }
         let removed = self.games.remove(idx);
         mainwin::set_games(self.games.clone());
-        let msg = tf("已将“{0}”移出列表。", &[removed.name.clone()]);
+        let msg = tf("已将“{0}”移出列表。", std::slice::from_ref(&removed.name));
         self.set_status(msg);
     }
 
@@ -453,7 +453,7 @@ impl GameState {
         let mut total_rows = self.rows.len();
         let query = self.search_text.trim().to_string();
         let has_query = !query.is_empty();
-        let mut selected_total = self.count_selected();
+        let selected_total = self.count_selected();
         y += 14.0;
         {
             let hdr = Rect::new(root_x + 2.0, y, root_w - 4.0, 34.0);
@@ -484,7 +484,6 @@ impl GameState {
                 // 添加后 self.rows 已缩短，必须立即刷新可见列表，避免后续仍使用旧索引导致越界
                 visible = self.visible_rows();
                 total_rows = self.rows.len();
-                selected_total = self.count_selected();
             }
             // 全选
             let mut left_of_search = add_r.x - 12.0;
@@ -528,7 +527,7 @@ impl GameState {
             if focused {
                 // 保持重绘以让光标闪烁
                 self.ui.animating = true;
-                if (now / 530) % 2 == 0 {
+                if (now / 530).is_multiple_of(2) {
                     let idx = ui::edit_caret_index(self.edit);
                     let prefix: String = String::from_utf16_lossy(&self.search_text.encode_utf16().take(idx).collect::<Vec<u16>>());
                     let pw = self.ui.text_w(&prefix, 12.5, 400);
@@ -585,7 +584,7 @@ impl GameState {
                 let text = if total_rows == 0 {
                     t("选择游戏文件夹后点击“扫描”，扫描到的程序会显示在这里。\n勾选要添加的游戏程序，再点击“添加所选游戏”。")
                 } else {
-                    tf("没有找到匹配“{0}”的游戏程序。\n可以换个关键词，或清空搜索框查看全部结果。", &[query.clone()])
+                    tf("没有找到匹配“{0}”的游戏程序。\n可以换个关键词，或清空搜索框查看全部结果。", std::slice::from_ref(&query))
                 };
                 let maxw = (inner.w - 40.0).max(60.0);
                 let (tw, th) = self.ui.wrapped_size(&text, 12.5, 400, maxw);
@@ -784,6 +783,14 @@ fn render(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         w32::WM_NCCALCSIZE => shell::nc_calc_size(hwnd, wp, lp),
+        w32::WM_ENTERSIZEMOVE => {
+            shell::start_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
+        w32::WM_EXITSIZEMOVE => {
+            shell::stop_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
         w32::WM_NCACTIVATE => LRESULT(1),
         w32::WM_GETMINMAXINFO => shell::min_max_info(hwnd, lp),
         w32::WM_NCHITTEST => {
@@ -892,7 +899,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_COMMAND => {
             let notif = ((wp.0 >> 16) & 0xFFFF) as u32;
-            let id = (wp.0 & 0xFFFF) as usize;
+            let id = wp.0 & 0xFFFF;
             // 搜索框每次输入变化（EN_CHANGE）立即同步并重绘，列表实时过滤
             if notif == 0x0300 && id == EDIT_SEARCH_ID {
                 with_state(|st| {
@@ -961,6 +968,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         w32::WM_DESTROY => {
+            shell::drop_jobs_for_window(hwnd);
             STATE.with(|s| {
                 *s.borrow_mut() = None;
             });

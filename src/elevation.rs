@@ -187,6 +187,38 @@ pub fn notify_shutdown() {
     }
 }
 
+const MAX_PIPE_ENTRIES: usize = 512;
+const MAX_PIPE_FIELD: usize = 64 * 1024;
+const MAX_PIPE_TOTAL: usize = 2 * 1024 * 1024;
+const MAX_PIPE_ERRORS: usize = 512;
+
+/// 读取无符号 LEB128 变长整数，带严格上限和防溢出校验。
+fn read_varint(h: HANDLE, limit: usize) -> Option<usize> {
+    let mut val: usize = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let mut b = [0u8; 1];
+        if !read_exact(h, &mut b) {
+            return None;
+        }
+        let part = (b[0] & 0x7F) as usize;
+        if shift >= usize::BITS || part > (usize::MAX >> shift) {
+            return None;
+        }
+        val |= part << shift;
+        if val > limit {
+            return None;
+        }
+        if b[0] & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift > 35 {
+            return None;
+        }
+    }
+}
+
 fn try_send(command: u8, entries: &[AppEntry]) -> Option<(i32, i32, i32, i32, Vec<String>)> {
     let timeout = 600u32;
     if !wait_pipe(timeout) {
@@ -221,7 +253,8 @@ fn try_send(command: u8, entries: &[AppEntry]) -> Option<(i32, i32, i32, i32, Ve
         }
         return None;
     }
-    let mut nums = [0u8; 16];
+    // 启动与关闭响应格式一致：5 个 i32（关闭/启动计数、已跳过/未运行、失败、已取消/已置前、错误条数）+ 错误字符串
+    let mut nums = [0u8; 20];
     if !read_exact(h, &mut nums) {
         unsafe {
             w32::CloseHandle(h);
@@ -231,28 +264,22 @@ fn try_send(command: u8, entries: &[AppEntry]) -> Option<(i32, i32, i32, i32, Ve
     let a = i32::from_le_bytes([nums[0], nums[1], nums[2], nums[3]]);
     let b = i32::from_le_bytes([nums[4], nums[5], nums[6], nums[7]]);
     let c = i32::from_le_bytes([nums[8], nums[9], nums[10], nums[11]]);
-    let count = i32::from_le_bytes([nums[12], nums[13], nums[14], nums[15]]).max(0);
+    let d = i32::from_le_bytes([nums[12], nums[13], nums[14], nums[15]]);
+    let count = i32::from_le_bytes([nums[16], nums[17], nums[18], nums[19]]).max(0) as usize;
+    if count > MAX_PIPE_ERRORS {
+        unsafe {
+            w32::CloseHandle(h);
+        }
+        return None;
+    }
     let mut errors = Vec::new();
     for _ in 0..count {
-        let mut len = 0usize;
-        let mut shift = 0u32;
-        loop {
-            let mut b = [0u8; 1];
-            if !read_exact(h, &mut b) {
-                unsafe {
-                    w32::CloseHandle(h);
-                }
-                return None;
+        let Some(len) = read_varint(h, MAX_PIPE_FIELD) else {
+            unsafe {
+                w32::CloseHandle(h);
             }
-            len |= ((b[0] & 0x7F) as usize) << shift;
-            if b[0] & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-            if shift > 35 {
-                break;
-            }
-        }
+            return None;
+        };
         let mut data = vec![0u8; len];
         if len > 0 && !read_exact(h, &mut data) {
             unsafe {
@@ -265,7 +292,7 @@ fn try_send(command: u8, entries: &[AppEntry]) -> Option<(i32, i32, i32, i32, Ve
     unsafe {
         w32::CloseHandle(h);
     }
-    Some((a, b, c, 0, errors))
+    Some((a, b, c, d, errors))
 }
 
 fn merge_result(dst: &mut LaunchResult, src: LaunchResult) {
@@ -335,7 +362,8 @@ fn create_pipe_instance() -> Option<HANDLE> {
         w32::CreateNamedPipeW(
             PCWSTR(w.as_ptr()),
             w32::PIPE_ACCESS_DUPLEX,
-            w32::PIPE_TYPE_BYTE | w32::PIPE_READMODE_BYTE | w32::PIPE_WAIT,
+            // PIPE_REJECT_REMOTE_CLIENTS（0x8）：只允许本机进程连接命名管道
+            w32::PIPE_TYPE_BYTE | w32::PIPE_READMODE_BYTE | w32::PIPE_WAIT | 0x0000_0008,
             4,
             4096,
             4096,
@@ -350,7 +378,33 @@ fn create_pipe_instance() -> Option<HANDLE> {
     }
 }
 
+fn send_error(h: HANDLE, msg: &str) {
+    let mut out = Vec::new();
+    out.push(0u8);
+    write_string(&mut out, msg);
+    write_all(h, &out);
+}
+
+/// 只信任当前软件自身的可执行文件连入管理管道：防止本机其它程序伪造提权指令。
+fn client_is_self(h: HANDLE) -> bool {
+    let mut pid: u32 = 0;
+    if unsafe { w32::GetNamedPipeClientProcessId(h, &mut pid) } == 0 || pid == 0 {
+        return false;
+    }
+    let self_exe = core::current_exe_path();
+    if self_exe.is_empty() {
+        return false;
+    }
+    match core::process_image_path(pid) {
+        core::ImagePath::Path(path) => path.eq_ignore_ascii_case(&self_exe),
+        _ => false,
+    }
+}
+
 fn handle_client(h: HANDLE, shutdown: &AtomicBool) {
+    if !client_is_self(h) {
+        return;
+    }
     let mut cmd = [0u8; 1];
     if !read_exact(h, &mut cmd) {
         return;
@@ -361,42 +415,31 @@ fn handle_client(h: HANDLE, shutdown: &AtomicBool) {
         return;
     }
     if command != CMD_LAUNCH && command != CMD_CLOSE && command != CMD_CLOSE_INTERACTIVE && command != CMD_CLOSE_INTERACTIVE_NO_CONFIRM {
-        let mut out = Vec::new();
-        out.push(0u8);
-        write_string(&mut out, &t("未知命令"));
-        write_all(h, &out);
+        send_error(h, &t("未知命令"));
         return;
     }
     let mut count_buf = [0u8; 4];
     if !read_exact(h, &mut count_buf) {
         return;
     }
-    let count = i32::from_le_bytes(count_buf).max(0);
-    let mut entries = Vec::new();
+    let count_raw = i32::from_le_bytes(count_buf);
+    if count_raw < 0 || count_raw as usize > MAX_PIPE_ENTRIES {
+        send_error(h, &t("请求数据无效"));
+        return;
+    }
+    let count = count_raw as usize;
+    let mut total: usize = 0;
+    let mut entries = Vec::with_capacity(count.min(64));
     for _ in 0..count {
         let mut fields: [String; 6] = Default::default();
         let mut bad = false;
         for f in fields.iter_mut() {
-            let mut len: usize = 0;
-            let mut shift = 0u32;
-            loop {
-                let mut b = [0u8; 1];
-                if !read_exact(h, &mut b) {
-                    bad = true;
-                    break;
-                }
-                len |= ((b[0] & 0x7F) as usize) << shift;
-                if b[0] & 0x80 == 0 {
-                    break;
-                }
-                shift += 7;
-                if shift > 35 {
-                    break;
-                }
-            }
-            if bad {
+            let remaining = MAX_PIPE_TOTAL.saturating_sub(total).min(MAX_PIPE_FIELD);
+            let Some(len) = read_varint(h, remaining) else {
+                bad = true;
                 break;
-            }
+            };
+            total += len;
             let mut data = vec![0u8; len];
             if len > 0 && !read_exact(h, &mut data) {
                 bad = true;
@@ -406,7 +449,8 @@ fn handle_client(h: HANDLE, shutdown: &AtomicBool) {
         }
         let mut flags = [0u8; 2];
         if bad || !read_exact(h, &mut flags) {
-            break;
+            send_error(h, &t("请求数据无效"));
+            return;
         }
         entries.push(AppEntry {
             id: std::mem::take(&mut fields[0]),
@@ -536,7 +580,6 @@ pub fn run_worker_server() {
             break;
         }
         if connected {
-            last_activity = Instant::now();
             handle_client(pipe, &shutdown);
             last_activity = Instant::now();
         }

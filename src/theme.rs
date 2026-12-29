@@ -178,24 +178,12 @@ pub fn is_acrylic(s: &AppSettings) -> bool {
 pub fn background_alpha(transparency: i32) -> u8 {
     let alpha = 86.0 - transparency as f64 * 0.55;
     let fraction = alpha.clamp(0.0, 100.0) / 100.0;
-    let mut value = (fraction * 255.0).round() as i32;
-    if value < 90 {
-        value = 90;
-    }
-    if value > 225 {
-        value = 225;
-    }
+    let value = ((fraction * 255.0).round() as i32).clamp(90, 225);
     value as u8
 }
 
 pub fn card_alpha(transparency: i32) -> u8 {
-    let mut value = 255 - (transparency as f64 * 1.25).round() as i32;
-    if value < 120 {
-        value = 120;
-    }
-    if value > 255 {
-        value = 255;
-    }
+    let value = (255 - (transparency as f64 * 1.25).round() as i32).clamp(120, 255);
     value as u8
 }
 

@@ -122,8 +122,8 @@ pub fn write_diagnostics(hwnd: windows::Win32::Foundation::HWND, exe_version: &s
     out.push_str(&format!("\n---- {} ----\n", t("设置")));
     let s = &cfg.settings;
     out.push_str(&format!(
-        "skin={} theme={} transparency={} language={} background={} auto_start={} game_mode={} workspace_mode={} hotkeys={} reduce_motion={} high_contrast={} tray_balloons={} trim_periodic={} confirm_force_close={} close_behavior_chosen={}\n",
-        s.skin, s.theme_color, s.acrylic_transparency, s.language, s.background, s.auto_start, s.game_mode, s.workspace_mode, s.hotkeys_enabled, s.reduce_motion, s.high_contrast, s.tray_balloons, s.trim_periodic, s.confirm_force_close, s.close_behavior_chosen
+        "skin={} theme={} transparency={} language={} background={} auto_start={} game_mode={} workspace_mode={} hotkeys={} reduce_motion={} high_contrast={} performance_mode={} renderer={} tray_balloons={} trim_periodic={} confirm_force_close={} close_behavior_chosen={}\n",
+        s.skin, s.theme_color, s.acrylic_transparency, s.language, s.background, s.auto_start, s.game_mode, s.workspace_mode, s.hotkeys_enabled, s.reduce_motion, s.high_contrast, s.performance_mode, if crate::gfx::is_hardware_renderer() { "GPU" } else { "CPU(WARP)" }, s.tray_balloons, s.trim_periodic, s.confirm_force_close, s.close_behavior_chosen
     ));
     out.push_str(&format!("{}: {}, {}: {}, {}: {}\n", t("应用总数"), cfg.apps.len(), t("游戏总数"), cfg.games.len(), t("分组总数"), cfg.workspaces.len()));
     if let Some(ws) = cfg.workspaces.iter().find(|w| w.id == cfg.settings.active_workspace_id) {

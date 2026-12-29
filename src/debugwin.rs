@@ -39,8 +39,8 @@ struct DebugState {
 }
 
 thread_local! {
-    static STATE: RefCell<Option<DebugState>> = RefCell::new(None);
-    static WIN: Cell<isize> = Cell::new(0);
+    static STATE: RefCell<Option<DebugState>> = const { RefCell::new(None) };
+    static WIN: Cell<isize> = const { Cell::new(0) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut DebugState) -> R) -> Option<R> {
@@ -172,7 +172,7 @@ impl DebugState {
         let mut ok = 0usize;
         let mut skipped = 0usize;
         let mut first_err = String::new();
-        let mut count = |res: Result<String, String>, ok: &mut usize, skipped: &mut usize, first_err: &mut String| {
+        let count = |res: Result<String, String>, ok: &mut usize, skipped: &mut usize, first_err: &mut String| {
             match res {
                 Ok(_) => *ok += 1,
                 Err(e) => {
@@ -572,7 +572,6 @@ impl DebugState {
                     }
                 }
             }
-            cy += h6 + gap - dy;
         }
         self.ui.end_scroll(&theme, sid);
 
@@ -636,6 +635,14 @@ fn render(hwnd: HWND) {
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         w32::WM_NCCALCSIZE => shell::nc_calc_size(hwnd, wp, lp),
+        w32::WM_ENTERSIZEMOVE => {
+            shell::start_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
+        w32::WM_EXITSIZEMOVE => {
+            shell::stop_modal_anim_pump(hwnd);
+            LRESULT(0)
+        }
         w32::WM_NCACTIVATE => LRESULT(1),
         w32::WM_GETMINMAXINFO => shell::min_max_info(hwnd, lp),
         w32::WM_NCHITTEST => {
