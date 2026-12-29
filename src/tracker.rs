@@ -122,6 +122,9 @@ fn exe_name(pid: u32) -> String {
 /// 校验记录是否仍对应同一个进程（存活且创建时间一致）。
 /// 对管理员进程可能查不到创建时间，此时用“进程仍存在 + 进程名一致”保守确认。
 fn record_alive(rec: &Record, snap_names: &HashMap<u32, String>) -> bool {
+    if crate::core::pid_exited(rec.pid) {
+        return false;
+    }
     let Some(snap_name) = snap_names.get(&rec.pid) else {
         return false;
     };

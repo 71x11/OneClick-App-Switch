@@ -217,11 +217,13 @@ fn parse_xml(input: &str) -> Result<Node, String> {
 fn parse_entry(n: &Node) -> AppEntry {
     AppEntry {
         id: n.text_of("Id").trim().to_string(),
-        name: n.text_of("Name"),
-        executable_path: n.text_of("ExecutablePath"),
-        arguments: n.text_of("Arguments"),
-        working_directory: n.text_of("WorkingDirectory"),
-        shortcut_path: n.text_of("ShortcutPath"),
+        name: n.text_of("Name").trim().to_string(),
+        executable_path: n.text_of("ExecutablePath").trim().to_string(),
+        // 旧版配置会把空元素写成带缩进换行的形式，必须去掉首尾空白，
+        // 否则空参数会被当成一个多余的命令行参数传给目标程序。
+        arguments: n.text_of("Arguments").trim().to_string(),
+        working_directory: n.text_of("WorkingDirectory").trim().to_string(),
+        shortcut_path: n.text_of("ShortcutPath").trim().to_string(),
         silent_launch: n.bool_of("SilentLaunch"),
         tray_on_silent: n.bool_of("TrayOnSilent"),
         is_game: n.bool_of("IsGame"),
@@ -251,7 +253,7 @@ fn parse_config(root: &Node) -> AppConfig {
         for c in &wss.children {
             let mut ws = WorkspaceConfig {
                 id: c.text_of("Id").trim().to_string(),
-                name: c.text_of("Name"),
+                name: c.text_of("Name").trim().to_string(),
                 apps: Vec::new(),
             };
             if let Some(apps) = c.child("Apps") {
@@ -266,9 +268,9 @@ fn parse_config(root: &Node) -> AppConfig {
             auto_start: s.bool_of("AutoStart"),
             silent_launch: s.bool_of("SilentLaunch"),
             game_mode: s.bool_of("GameMode"),
-            game_scan_directory: s.text_of("GameScanDirectory"),
+            game_scan_directory: s.text_of("GameScanDirectory").trim().to_string(),
             workspace_mode: s.bool_of("WorkspaceMode"),
-            active_workspace_id: s.text_of("ActiveWorkspaceId"),
+            active_workspace_id: s.text_of("ActiveWorkspaceId").trim().to_string(),
             ..AppSettings::default()
         };
         let tc = s.text_of("ThemeColor");

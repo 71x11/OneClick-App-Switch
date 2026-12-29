@@ -340,11 +340,9 @@ pub fn check_latest() -> Result<UpdateInfo, String> {
         return Err(t("未能解析最新版本信息"));
     }
     let assets = parse_assets(&body);
-    // 优先选择 .exe 安装包；否则退回到第一个可下载附件
-    let chosen = assets
-        .iter()
-        .find(|(name, u, _)| name.to_ascii_lowercase().ends_with(".exe") && !u.trim().is_empty())
-        .or_else(|| assets.iter().find(|(_, u, _)| !u.trim().is_empty()));
+    // 只直接下载 .exe 安装包；多个 .exe 时选择与本地当前程序文件名匹配度最高的附件
+    let local_name = local_exe_filename();
+    let chosen = choose_download_asset(&assets, &local_name);
     let (download_url, asset_name, asset_size) = match chosen {
         Some((name, dl, size)) => (
             Some(dl.clone()),
@@ -355,6 +353,90 @@ pub fn check_latest() -> Result<UpdateInfo, String> {
     };
     let latest = normalize_version(&tag);
     Ok(UpdateInfo { version: latest, url, download_url, asset_name, asset_size })
+}
+
+fn local_exe_filename() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "OneClick App Switch.exe".to_string())
+}
+
+fn normalize_filename(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn edit_distance_chars(a: &[char], b: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// 计算 Release 附件文件名与本地旧版本 exe 文件名的匹配度（0～10000，越高越像）。
+fn filename_match_score(asset_name: &str, local_name: &str) -> u32 {
+    let a = asset_name.trim().to_lowercase();
+    let b = local_name.trim().to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    if a == b {
+        return 10000;
+    }
+    let an = normalize_filename(&a);
+    let bn = normalize_filename(&b);
+    if an.is_empty() || bn.is_empty() {
+        return 0;
+    }
+    if an == bn {
+        return 9000;
+    }
+    let a_stem = normalize_filename(a.strip_suffix(".exe").unwrap_or(&a));
+    let b_stem = normalize_filename(b.strip_suffix(".exe").unwrap_or(&b));
+    if !a_stem.is_empty() && a_stem == b_stem {
+        return 8800;
+    }
+    if !a_stem.is_empty() && !b_stem.is_empty() && (a_stem.contains(&b_stem) || b_stem.contains(&a_stem)) {
+        return 8200;
+    }
+    let ac: Vec<char> = an.chars().collect();
+    let bc: Vec<char> = bn.chars().collect();
+    let max_len = ac.len().max(bc.len());
+    if max_len == 0 {
+        return 0;
+    }
+    let dist = edit_distance_chars(&ac, &bc);
+    ((max_len.saturating_sub(dist) as u64 * 8000 / max_len as u64) as u32).min(8000)
+}
+
+type ReleaseAsset = (String, String, Option<u64>);
+
+/// 从 Release 附件中挑选要直接下载的安装包：仅考虑 .exe，并按与本地旧版本文件名的匹配度从高到低选。
+fn choose_download_asset<'a>(assets: &'a [ReleaseAsset], local_name: &str) -> Option<&'a ReleaseAsset> {
+    let mut best: Option<(&'a ReleaseAsset, u32)> = None;
+    for asset in assets {
+        let (name, url, _) = asset;
+        if !name.trim().to_ascii_lowercase().ends_with(".exe") || url.trim().is_empty() {
+            continue;
+        }
+        let score = filename_match_score(name, local_name);
+        if best.map(|(_, s)| score > s).unwrap_or(true) {
+            best = Some((asset, score));
+        }
+    }
+    best.map(|(a, _)| a)
 }
 
 pub fn releases_page() -> &'static str {
@@ -705,5 +787,35 @@ mod tests {
         assert!(!is_newer("1.1.5", "1.2.0"));
         assert!(!is_newer("1.2.0", "1.2.0"));
         assert!(is_newer("v1.10.0", "1.9.9"));
+    }
+
+    fn test_asset(name: &str) -> ReleaseAsset {
+        (name.to_string(), format!("https://example.invalid/{name}"), Some(1024))
+    }
+
+    #[test]
+    fn picks_exe_asset_closest_to_local_exe_filename() {
+        let assets = vec![
+            test_asset("checksums.txt"),
+            test_asset("OtherTool.exe"),
+            test_asset("OneClick.App.Switch.Setup.exe"),
+            test_asset("OneClick.App.Switch.exe"),
+        ];
+        let chosen = choose_download_asset(&assets, "OneClick App Switch.exe").expect("asset");
+        assert_eq!(chosen.0, "OneClick.App.Switch.exe");
+        assert!(filename_match_score("OneClick.App.Switch.exe", "OneClick App Switch.exe") > filename_match_score("OtherTool.exe", "OneClick App Switch.exe"));
+    }
+
+    #[test]
+    fn exact_filename_match_wins_regardless_of_order() {
+        let assets = vec![test_asset("OneClick.App.Switch.exe"), test_asset("OneClick App Switch.exe")];
+        let chosen = choose_download_asset(&assets, "OneClick App Switch.exe").expect("asset");
+        assert_eq!(chosen.0, "OneClick App Switch.exe");
+    }
+
+    #[test]
+    fn no_exe_asset_means_no_direct_download() {
+        let assets = vec![test_asset("checksums.txt"), test_asset("readme.pdf")];
+        assert!(choose_download_asset(&assets, "OneClick App Switch.exe").is_none());
     }
 }

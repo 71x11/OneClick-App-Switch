@@ -145,6 +145,23 @@ pub enum ImagePath {
     Gone,
 }
 
+/// 判断一个仍在进程快照中的 PID 是否其实已经退出（只差还有句柄没关闭的僵尸进程对象）。
+/// 普通权限打不开的高权限进程无法据此判断，按“仍在运行”保守处理。
+pub fn pid_exited(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    unsafe {
+        let h = w32::OpenProcess(w32::PROCESS_SYNCHRONIZE | w32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_invalid() || h == w32::INVALID_HANDLE_VALUE {
+            return w32::GetLastError() == 87; // ERROR_INVALID_PARAMETER：进程对象已不存在
+        }
+        let r = w32::WaitForSingleObject(h, 0);
+        w32::CloseHandle(h);
+        r == w32::WAIT_OBJECT_0
+    }
+}
+
 pub fn process_image_path(pid: u32) -> ImagePath {
     unsafe {
         let h = w32::OpenProcess(w32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -323,7 +340,10 @@ pub fn entries_running(entries: &[AppEntry]) -> Vec<bool> {
         if tracked.is_empty() {
             continue;
         }
-        let family = family_in_snapshot(&snap, tracked);
+        let family: Vec<u32> = family_in_snapshot(&snap, tracked)
+            .into_iter()
+            .filter(|pid| !pid_exited(*pid))
+            .collect();
         if !family.is_empty() {
             result[i] = true;
             // 运行期间持续把新出现的孙进程记入轨迹，防止中间父进程退出后丢失（批量写入，避免反复读盘）
@@ -361,7 +381,7 @@ pub fn entries_running(entries: &[AppEntry]) -> Vec<bool> {
                 _ => continue,
             };
             for pid in pids {
-                if pid == me {
+                if pid == me || pid_exited(pid) {
                     continue;
                 }
                 let entry = path_cache.entry(pid).or_insert_with(|| Some(process_image_path(pid)));
@@ -418,7 +438,7 @@ pub fn find_process_pids(entry: &AppEntry) -> Vec<u32> {
     let tracked = tracker::live_pids_for_key(&key);
     if !tracked.is_empty() {
         for pid in family_in_snapshot(&snap, &tracked) {
-            if !out.contains(&pid) {
+            if !pid_exited(pid) && !out.contains(&pid) {
                 out.push(pid);
             }
         }
@@ -438,7 +458,7 @@ pub fn find_process_pids(entry: &AppEntry) -> Vec<u32> {
     }
     let me = self_pid();
     for p in &snap {
-        if p.pid == me {
+        if p.pid == me || pid_exited(p.pid) {
             continue;
         }
         let proc_name = strip_exe(&p.exe).to_lowercase();
@@ -864,7 +884,8 @@ fn launch_entries_core(entries: &[AppEntry], restore_mode: bool, allow_shell_fal
             std::thread::sleep(Duration::from_millis(80));
         }
         for (entry, _handle, ok) in &verify_list {
-            if *ok || entry_running(entry) {
+            let still_run = entry_running(entry);
+            if *ok || still_run {
                 continue;
             }
             out.result.started = (out.result.started - 1).max(0);
@@ -927,14 +948,15 @@ fn launch_directly(entry: &AppEntry, show_state: i32, allow_shell_fallback: bool
     } else {
         entry.executable_path.clone()
     };
-    let mut wd = entry.working_directory.clone();
+    let mut wd = entry.working_directory.trim().to_string();
     if wd.is_empty() || !dir_exists(&wd) {
         wd = parent_dir(&exe);
     }
-    let cmdline = if entry.arguments.is_empty() {
+    let arguments = entry.arguments.trim();
+    let cmdline = if arguments.is_empty() {
         format!("\"{}\"", exe)
     } else {
-        format!("\"{}\" {}", exe, entry.arguments)
+        format!("\"{}\" {}", exe, arguments)
     };
     let w_exe = wide(&exe);
     let mut cmd_w = wide(&cmdline);
@@ -980,8 +1002,9 @@ fn launch_directly(entry: &AppEntry, show_state: i32, allow_shell_fallback: bool
 fn launch_via_shell_open(entry: &AppEntry, show_state: i32) -> Result<Option<u32>, u32> {
     let exe = entry.executable_path.clone();
     let w_file = wide(&exe);
-    let w_params = wide(&entry.arguments);
-    let mut wd = entry.working_directory.clone();
+    let arguments = entry.arguments.trim();
+    let w_params = wide(arguments);
+    let mut wd = entry.working_directory.trim().to_string();
     if wd.is_empty() || !dir_exists(&wd) {
         wd = parent_dir(&exe);
     }
@@ -992,7 +1015,7 @@ fn launch_via_shell_open(entry: &AppEntry, show_state: i32) -> Result<Option<u32
         hwnd: null_hwnd(),
         lpVerb: w!("open"),
         lpFile: PCWSTR(w_file.as_ptr()),
-        lpParameters: if entry.arguments.is_empty() { PCWSTR::null() } else { PCWSTR(w_params.as_ptr()) },
+        lpParameters: if arguments.is_empty() { PCWSTR::null() } else { PCWSTR(w_params.as_ptr()) },
         lpDirectory: if wd.is_empty() { PCWSTR::null() } else { PCWSTR(w_dir.as_ptr()) },
         nShow: show_state,
         ..Default::default()
@@ -1210,6 +1233,8 @@ fn post_close_all_windows(pid: u32) -> bool {
 struct CloseGroup {
     entry: AppEntry,
     handles: Vec<ProcHandle>,
+    /// 确实存在、但当前权限打不开的进程（典型是管理员权限运行的程序）
+    unopenable_pids: Vec<u32>,
     had_process: bool,
     cancelled: bool,
 }
@@ -1223,7 +1248,11 @@ fn close_rescan_group(g: &mut CloseGroup) {
             probe.push(h.pid);
         }
     }
-    let add_pid = |pid: u32, handles: &mut Vec<ProcHandle>, had: &mut bool| {
+    g.unopenable_pids.retain(|pid| !pid_exited(*pid));
+    let add_pid = |pid: u32,
+                   handles: &mut Vec<ProcHandle>,
+                   had: &mut bool,
+                   unopenable: &mut Vec<u32>| {
         if let Some(pos) = handles.iter().position(|h| h.pid == pid) {
             if handles[pos].alive() {
                 return;
@@ -1232,27 +1261,64 @@ fn close_rescan_group(g: &mut CloseGroup) {
             if let Some(nh) = ProcHandle::open(pid) {
                 handles[pos] = nh;
                 *had = true;
+            } else {
+                *had = true;
+                if !unopenable.contains(&pid) {
+                    unopenable.push(pid);
+                }
             }
             return;
         }
         if let Some(h) = ProcHandle::open(pid) {
             handles.push(h);
             *had = true;
+        } else {
+            // 进程确实存在但拿不到句柄（例如高权限进程）：不能当成“没有在运行”
+            *had = true;
+            if !unopenable.contains(&pid) {
+                unopenable.push(pid);
+            }
         }
     };
     for pid in roots {
-        add_pid(pid, &mut g.handles, &mut g.had_process);
+        add_pid(pid, &mut g.handles, &mut g.had_process, &mut g.unopenable_pids);
     }
     for pid in find_descendant_pids(&probe) {
-        add_pid(pid, &mut g.handles, &mut g.had_process);
+        add_pid(pid, &mut g.handles, &mut g.had_process, &mut g.unopenable_pids);
     }
+}
+
+/// 批量关闭前判断：是否有条目当前有进程存在、但当前权限无法打开/结束（例如以管理员身份运行的高权限程序）。
+/// 若为 true，界面可先通过 UAC 启动管理员工作进程再关闭。
+pub fn entries_need_elevation(entries: &[AppEntry]) -> bool {
+    if is_process_elevated() {
+        return false;
+    }
+    for e in entries {
+        for pid in find_process_pids(e) {
+            if pid_exited(pid) {
+                continue;
+            }
+            match ProcHandle::open(pid) {
+                Some(h) if h.can_kill => {}
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 
 pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_close: bool) -> CloseResult {
     let mut result = CloseResult::default();
     let mut groups: Vec<CloseGroup> = entries
         .iter()
-        .map(|entry| CloseGroup { entry: entry.clone(), handles: Vec::new(), had_process: false, cancelled: false })
+        .map(|entry| CloseGroup {
+            entry: entry.clone(),
+            handles: Vec::new(),
+            unopenable_pids: Vec::new(),
+            had_process: false,
+            cancelled: false,
+        })
         .collect();
 
     for g in &mut groups {
@@ -1521,6 +1587,16 @@ pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_clos
                         .unwrap_or_else(|| t("未能结束进程（可能需要管理员权限）")),
                 );
                 break;
+            }
+        }
+        if !failed && !g.unopenable_pids.is_empty() {
+            let still_present = find_process_pids(&g.entry);
+            if g.unopenable_pids
+                .iter()
+                .any(|pid| still_present.contains(pid) && !pid_exited(*pid))
+            {
+                failed = true;
+                reason = Some(t("需要管理员权限"));
             }
         }
         if failed {

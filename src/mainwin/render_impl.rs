@@ -195,39 +195,6 @@ impl MainState {
             let tip_new = t("新建一个分组并切换过去");
             let tip_ren = t("给当前分组改名");
             let tip_del = t("删除当前分组（只删除列表，不会关闭或删除其中的软件）");
-            // 用自绘按钮保持 11.5 号字体高度 30
-            let draw_small_btn = |ui: &mut Ui, id: u64, r: Rect, label: &str, danger: bool, enabled: bool, tip: &str| -> bool {
-                let hovered = enabled && ui.hover(r);
-                if hovered {
-                    ui.hover_id = Some(id);
-                    ui.cursor = CursorKind::Hand;
-                }
-                if hovered && ui.press_fresh && ui.lbutton_down && ui.press_target.is_none() {
-                    ui.press_target = Some(id);
-                }
-                let pressed = ui.press_target == Some(id) && ui.lbutton_down && hovered;
-                let clicked = hovered && ui.release_pending && ui.press_target == Some(id);
-                let s = ui.anim_to(id, if pressed && hovered { 0.96 } else if hovered { 1.03 } else { 1.0 }, 0.045);
-                ui.gfx.push_scale_about(r.cx(), r.cy(), s);
-                let op_target = if !enabled { 0.5 } else if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
-                let op = ui.anim_to(id ^ 0x9E37_79B9_7F4A_7C15, op_target, 0.055);
-                let (bg, fg, bd) = if danger {
-                    (theme::rgb(255, 241, 243), theme::rgb(220, 38, 38), theme::rgb(250, 205, 211))
-                } else {
-                    (theme::WHITE, theme::TEXT_PRIMARY, theme::rgb(217, 225, 236))
-                };
-                let bg = if op < 1.0 { theme::blend(bg, theme::WHITE, op) } else { bg };
-                let fg = if op < 1.0 { theme::blend(fg, theme::WHITE, op) } else { fg };
-                let bd = if op < 1.0 { theme::blend(bd, theme::WHITE, op) } else { bd };
-                ui.gfx.fill_round_rect(r, 12.0, bg);
-                ui.gfx.stroke_round_rect(r, 12.0, bd, 1.0);
-                ui.gfx.draw_text_in(r, label, 11.5, 600, fg, HAlign::Center, VAlign::Center, false, false);
-                ui.gfx.pop_transform();
-                if hovered {
-                    ui.tip(id, true, tip);
-                }
-                clicked
-            };
             let mut ws_click: Option<usize> = None;
             {
                 let tabs_x = lx + lw + 10.0;
@@ -341,13 +308,14 @@ impl MainState {
                     }
                 }
             }
-            if draw_small_btn(&mut self.ui, ui::wid("ws_new"), new_r, &lbl_new, false, !self.busy, &tip_new) {
+            // 统一走通用按钮绘制（11.5 号字、高度 30），与其它按钮共享悬停呼吸放大/按下缩小动画
+            if self.ui.button_ex(&theme, ui::wid("ws_new"), new_r, &lbl_new, 11.5, BtnKind::Secondary, BtnIcon::None, !self.busy, Some(&tip_new)) {
                 cmds.push(Cmd::NewWorkspace);
             }
-            if draw_small_btn(&mut self.ui, ui::wid("ws_ren"), ren_r, &lbl_ren, false, !self.busy && self.active_ws.is_some(), &tip_ren) {
+            if self.ui.button_ex(&theme, ui::wid("ws_ren"), ren_r, &lbl_ren, 11.5, BtnKind::Secondary, BtnIcon::None, !self.busy && self.active_ws.is_some(), Some(&tip_ren)) {
                 cmds.push(Cmd::RenameWorkspace);
             }
-            if draw_small_btn(&mut self.ui, ui::wid("ws_del"), del_r, &lbl_del, true, !self.busy && self.workspaces.len() > 1, &tip_del) {
+            if self.ui.button_ex(&theme, ui::wid("ws_del"), del_r, &lbl_del, 11.5, BtnKind::Danger, BtnIcon::None, !self.busy && self.workspaces.len() > 1, Some(&tip_del)) {
                 cmds.push(Cmd::DeleteWorkspace);
             }
             if let Some(i) = ws_click {
@@ -393,24 +361,8 @@ impl MainState {
             if let Some(v) = self.ui.switch(&theme, ui::wid("sw_game_mode"), gm_rect, &gm_lbl, self.settings.game_mode, SwitchKind::Main, !self.busy, Some(&tip_gm)) {
                 cmds.push(Cmd::ToggleGameMode(v));
             }
-            // “管理游戏”按钮（12 号字）
-            let hovered = !self.busy && self.ui.hover(game_btn);
-            if hovered {
-                self.ui.hover_id = Some(ui::wid("btn_game_list"));
-                self.ui.cursor = CursorKind::Hand;
-            }
-            let gid = ui::wid("btn_game_list");
-            if hovered && self.ui.press_fresh && self.ui.lbutton_down && self.ui.press_target.is_none() {
-                self.ui.press_target = Some(gid);
-            }
-            let gclick = hovered && self.ui.release_pending && self.ui.press_target == Some(gid);
-            self.ui.gfx.fill_round_rect(game_btn, 12.0, theme::WHITE);
-            self.ui.gfx.stroke_round_rect(game_btn, 12.0, theme::rgb(217, 225, 236), 1.0);
-            self.ui.gfx.draw_text_in(game_btn, &g_lbl, 12.0, 600, theme::TEXT_PRIMARY, HAlign::Center, VAlign::Center, false, false);
-            if hovered {
-                self.ui.tip(gid, true, &tip_play);
-            }
-            if gclick {
+            // “管理游戏”按钮（12 号字）：走通用按钮绘制，与其它按钮共享悬停呼吸放大/按下缩小动画
+            if self.ui.button_ex(&theme, ui::wid("btn_game_list"), game_btn, &g_lbl, 12.0, BtnKind::Secondary, BtnIcon::None, !self.busy, Some(&tip_play)) {
                 cmds.push(Cmd::ShowGame);
             }
         }
@@ -471,14 +423,15 @@ impl MainState {
             } else {
                 let clear_id = ui::wid("btn_search_clear");
                 let clear_r = Rect::new(sbox.right() - 32.0, sbox.cy() - 13.0, 24.0, 26.0);
-                let ch = self.ui.hover(clear_r);
+                let (ch, clear_clicked, _) = self.ui.hit_press(clear_id, clear_r);
+                let clear_scale = self.ui.press_scale(clear_id, ch, 1.03);
+                self.ui.gfx.push_scale_about(clear_r.cx(), clear_r.cy(), clear_scale);
                 if ch {
-                    self.ui.hover_id = Some(clear_id);
-                    self.ui.cursor = CursorKind::Hand;
                     self.ui.gfx.fill_round_rect(clear_r, 8.0, theme::rgb(238, 242, 247));
                 }
                 self.ui.gfx.draw_text_in(clear_r, "×", 15.0, 600, if ch { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY }, HAlign::Center, VAlign::Center, false, false);
-                if ch && self.ui.release_pending {
+                self.ui.gfx.pop_transform();
+                if clear_clicked {
                     self.search_query.clear();
                     ui::set_edit_text(self.search_edit, "");
                     self.drag_item = None;
@@ -610,9 +563,12 @@ impl MainState {
             let list_id = ui::wid("list_scroll");
             let ws_key: i64 = self.active_ws.map(|i| i as i64).unwrap_or(-1);
             let n = visible_idxs.len();
-            let row_h = 78.0;
+            let row_h = 72.0;
             let content_h = n as f32 * row_h;
-            // 滚动区域比卡片列向右多出 14px：滚动条停靠在窗口右侧留白里，不再压在卡片与“关闭/删除”按钮上
+            // 老版列表栏样式：所有应用共用一个圆角列表底板，行与行之间只用细分隔线区分，不再给每个应用单独画卡片边框
+            let list_panel = Rect::new(content.x, content.y, (content.w - 4.0).max(50.0), content.h);
+            self.ui.card(&theme, list_panel, 18.0);
+            // 滚动区域比列表底板向右多出 14px：滚动条停靠在窗口右侧留白里，不再压住“关闭/删除”按钮
             let scroll_area = Rect::new(content.x, content.y, content.w + 14.0, content.h);
             let off = self.ui.begin_scroll(list_id, scroll_area, content_h, content.h, false);
             let mouse_in_list = content.contains(self.ui.mouse.0, self.ui.mouse.1);
@@ -636,13 +592,13 @@ impl MainState {
                 let slot_id = ui::wid(&format!("row_slot_{}_{}", ws_key, entry.id));
                 let slot = if reduce { slot_target } else { self.ui.anim_to(slot_id, slot_target, 0.065) };
                 let row_y = content.y + slot - off;
-                let card = Rect::new(content.x, row_y, (content.w - 4.0).max(50.0), 68.0);
+                let card = Rect::new(content.x, row_y, (content.w - 4.0).max(50.0), row_h);
                 if card.bottom() < content.y - 1.0 || card.y > content.bottom() + 1.0 {
                     continue;
                 }
                 let dragging = self.drag_item == Some(i) && self.drag_active;
                 let card_hover = self.ui.hover(card);
-                // dnd-kit 风格：悬停/拖动时的阴影、描边与抬升都平滑过渡
+                // 悬停/拖动仍保留柔和的淡入与抬升，但平时不画包围单个应用的边框
                 let hover_id = ui::wid(&format!("card_hover_{}_{}", ws_key, entry.id));
                 let hover_target = if card_hover || dragging { 1.0 } else { 0.0 };
                 let hv = if reduce { hover_target } else { self.ui.anim_to(hover_id, hover_target, 0.07) };
@@ -652,25 +608,29 @@ impl MainState {
                     self.ui.anim_to(ui::wid("drag_card_lift"), if dragging { 1.0 } else { 0.0 }, 0.075)
                 };
                 let mut scaled = false;
-                let s = 1.0 + 0.018 * lift;
+                let s = 1.0 + 0.014 * lift;
                 if (s - 1.0).abs() > 0.0005 {
                     self.ui.gfx.push_scale_about(card.cx(), card.cy(), s);
                     scaled = true;
                 }
-                let shadow_a = 0.07 * hv + 0.11 * lift;
-                if shadow_a > 0.005 {
-                    self.ui.shadow(card, 16.0, shadow_a);
+                // 行与行之间的细分隔线（拖动时被抬起的行不画）
+                if vis_pos > 0 && lift < 0.05 {
+                    let sep = Rect::new(card.x + 16.0, card.y, (card.w - 32.0).max(10.0), 1.0);
+                    self.ui.gfx.fill_rect(sep, theme::with_a(theme.card_border, 170));
                 }
-                let border_col = theme::blend(
-                    theme::blend(theme.accent_soft_border, theme.card_border, hv),
-                    theme.accent,
-                    lift,
-                );
-                self.ui.gfx.fill_round_rect(card, 16.0, theme.card);
-                self.ui.gfx.stroke_round_rect(card, 16.0, border_col, 1.0 + 0.8 * lift);
+                // 行悬停高亮：圆角浅主题色底片（拖动时改为带阴影的抬升行）
+                let row_hl = Rect::new(card.x + 6.0, card.y + 2.0, (card.w - 12.0).max(20.0), row_h - 4.0);
+                if lift > 0.005 {
+                    self.ui.shadow(row_hl, 14.0, 0.10 * lift);
+                    let lifted_bg = theme::blend(theme.card, theme.accent_soft, 0.35 * lift);
+                    self.ui.gfx.fill_round_rect(row_hl, 14.0, lifted_bg);
+                } else if hv > 0.005 {
+                    let hl = theme::with_a(theme.accent_soft, (theme.accent_soft.a * 255.0 * hv) as u8);
+                    self.ui.gfx.fill_round_rect(row_hl, 14.0, hl);
+                }
                 // 运行中的应用左侧加一条主题色指示条
                 if is_running {
-                    self.ui.gfx.fill_round_rect(Rect::new(card.x + 1.0, card.y + 16.0, 3.0, 36.0), 1.5, theme.accent);
+                    self.ui.gfx.fill_round_rect(Rect::new(card.x + 1.0, card.y + (row_h - 36.0) / 2.0, 3.0, 36.0), 1.5, theme.accent);
                 }
 
                 // 拖动把手
@@ -1020,7 +980,7 @@ impl MainState {
         let yc = self.ui.mouse.1 - content.y + off2;
         let mut target = 0usize;
         for i in 0..count {
-            let center = i as f32 * row_h + 34.0;
+            let center = i as f32 * row_h + row_h / 2.0;
             if yc > center {
                 target = i + 1;
             }

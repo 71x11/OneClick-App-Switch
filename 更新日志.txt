@@ -1,5 +1,43 @@
 应用一键开关 更新日志
 
+[1.11.4] - 2026-12-29
+- 修复 NodeLane Island 等程序从软件启动后立即退出、却误报“已打开”的问题：读取配置时去掉 XML 空元素携带的换行和缩进空白，避免空参数变成多余的命令行参数；启动时也会再次清理参数与工作目录首尾空白，兼容已存在的旧配置
+- 修复已退出但仍被句柄留在进程快照中的“僵尸进程对象”被误判为仍在运行的问题：运行检测、进程追踪和启动校验都会排除已退出进程，不再出现“进程存活=false 但运行检测=true”的误判及随之触发的自动拉起循环
+- 修复以管理员权限运行的软件（如 InputTip）在列表显示“运行中”，点击关闭却提示“没有在运行”的问题：现在能区分“确实没运行”和“进程存在但当前权限打不开”；关闭这类高权限进程时会按需弹出 UAC 启动隐藏的管理员工作进程来结束它，若取消授权则明确提示“需要管理员权限”
+- 优化关闭流程对高权限进程的识别，避免把无法打开句柄的进程误计为未运行
+
+==================== English ====================
+- Fixed apps such as NodeLane Island exiting immediately after being launched from the app while being falsely reported as "Opened": whitespace/newlines inside empty XML elements are now trimmed when loading the config so an empty Arguments field no longer becomes an extra command-line argument; arguments and working directory are trimmed again at launch time so existing old configs work too
+- Fixed exited processes still present in the process snapshot as zombie objects (kept alive by open handles) being treated as running: running detection, process tracking and launch verification now ignore exited processes, eliminating the "process alive = false but running check = true" misjudgment and the auto-restart loop it caused
+- Fixed admin-level apps (such as InputTip) showing "Running" in the list while clicking Close reported "not running": the app now distinguishes "really not running" from "process exists but cannot be opened with current privileges"; closing such a high-privilege process now triggers a UAC prompt on demand to start a hidden elevated worker process and terminate it, and reports "Administrator privileges required" if authorization is cancelled
+- Improved close-flow handling of high-privilege processes so processes whose handles cannot be opened are no longer counted as not running
+
+[1.11.3] - 2026-12-29
+- 修复“管理游戏”按钮缺少悬停放大 / 按下缩小动效的问题：改为使用与其它按钮相同的呼吸缩放动画，悬停时缓慢放大再缩回并反复循环，按下时略微缩小，移开后平滑复位
+- 排查并统一其他缺少动效的按钮：分组栏的“＋ 新建 / 重命名 / 删除”改用通用的按钮缩放动画；搜索框右侧的清空“×”也补上相同的悬停呼吸与按压反馈；其余窗口的按钮经检查均已接入统一的按钮动效
+
+==================== English ====================
+- Fixed the "Manage Games" button missing the hover grow / press shrink animation: it now uses the same breathing scale animation as other buttons, slowly growing and shrinking in a loop while hovered, shrinking slightly when pressed, and easing back smoothly on mouse leave
+- Audited and unified other buttons missing animation: the group-bar "+ New / Rename / Delete" buttons now use the shared button scale animation, and the clear "×" button in the search box now has the same hover breathing and press feedback; buttons in all other windows were verified to use the unified button animation already
+
+[1.11.2] - 2026-12-29
+- 主界面应用列表恢复为老版列表栏观感：所有应用共用一个圆角列表底板，行与行之间只用一条细分隔线区分，不再给每个应用单独套一圈卡片边框和描边
+- 保留列表悬停时的浅色圆角高亮、拖动排序时的轻微抬升阴影以及行位置变化的平滑过渡，列表行距略微收紧，同屏可以看到更多应用
+
+==================== English ====================
+- Restored the classic list-bar look for the main app list: all apps now share one rounded list panel, with thin divider lines between rows instead of a separate card outline and border around every app
+- Kept the soft rounded hover highlight, the slight lift-and-shadow effect while drag-sorting, and smooth row position transitions; row spacing is slightly tighter so more apps fit on screen
+
+[1.11.1] - 2026-12-29
+- 优化检查更新时的安装包选择：从 Release 附件中仅挑选 `.exe`，若存在多个 `.exe` 会根据文件名与本地旧版本当前 exe 文件名的匹配度（完全一致 > 忽略空格 / 点 / 下划线后一致 > 名称包含 > 字符相似度）选择最贴近的安装包，不再盲目下载第一个附件
+- 如果 Release 中没有可直接下载的 `.exe` 安装包，不再退而下载校验文件等其它附件，而是提示打开下载页面手动选择
+- 更新日志补充对应的安装包选择说明，同步版本号与 README
+
+==================== English ====================
+- Improved installer selection during update checks: only `.exe` Release assets are considered, and when multiple `.exe` assets exist the one whose filename best matches the current local executable filename is chosen (exact match > match ignoring spaces/dots/underscores > name containment > character similarity), instead of blindly taking the first asset
+- If a Release has no directly downloadable `.exe` asset, the app no longer falls back to downloading other files such as checksums; it directs the user to the release page for manual selection
+- Updated the update-check notes in README and synchronized the version number
+
 [1.11.0] - 2026-12-29
 - 任务调度：批量操作或确认框占用时仍继续检查定时与间隔任务，不再因为错过设定分钟导致当天定时任务漏执行；同一任务入队前自动去重；进程触发任务改为后台线程获取进程快照，完成后统一评估，避免界面线程卡顿；修复 `every N h` 小时写法无法解析的问题
 - 关机 / 注销前先保存窗口尺寸与设置，关机、注销等系统关闭路径不再丢失窗口大小和设置

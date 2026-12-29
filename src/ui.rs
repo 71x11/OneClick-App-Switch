@@ -407,7 +407,7 @@ impl Ui {
     }
 
     /// 悬浮缩放：悬停时循环呼吸；按下缩小；移开后平滑回原大小
-    fn press_scale(&mut self, id: u64, hovered: bool, hover_scale: f32) -> f32 {
+    pub fn press_scale(&mut self, id: u64, hovered: bool, hover_scale: f32) -> f32 {
         if self.reduce_motion {
             return 1.0;
         }

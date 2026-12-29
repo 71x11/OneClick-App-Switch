@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, HANDLE};
+use windows::Win32::UI::Shell::SHELLEXECUTEINFOW;
 
 const CMD_LAUNCH: u8 = 1;
 const CMD_CLOSE: u8 = 2;
@@ -219,9 +220,25 @@ fn read_varint(h: HANDLE, limit: usize) -> Option<usize> {
     }
 }
 
+fn wait_pipe_ready(timeout_ms: u32) -> bool {
+    let start = Instant::now();
+    loop {
+        if wait_pipe(0) {
+            return true;
+        }
+        if start.elapsed().as_millis() as u32 >= timeout_ms {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn try_send(command: u8, entries: &[AppEntry]) -> Option<(i32, i32, i32, i32, Vec<String>)> {
-    let timeout = 600u32;
-    if !wait_pipe(timeout) {
+    try_send_wait(command, entries, 600)
+}
+
+fn try_send_wait(command: u8, entries: &[AppEntry], timeout: u32) -> Option<(i32, i32, i32, i32, Vec<String>)> {
+    if !wait_pipe_ready(timeout) {
         return None;
     }
     let h = open_pipe(w32::GENERIC_READ | w32::GENERIC_WRITE, 1500)?;
@@ -338,6 +355,43 @@ pub fn launch_entries_for_restore_smart(entries: &[AppEntry]) -> LaunchResult {
     result
 }
 
+/// 通过 UAC 按需启动一个隐藏的管理员工作进程（只运行命名管道服务，不再打开第二个界面）。
+fn spawn_elevated_worker() -> Result<(), u32> {
+    let exe = core::current_exe_path();
+    if exe.is_empty() {
+        return Err(87);
+    }
+    let w_file = to_wide(&exe);
+    let w_params = to_wide("--elevated-worker");
+    let w_dir = to_wide(&crate::util::parent_dir(&exe));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: windows::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND(std::ptr::null_mut()),
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(w_file.as_ptr()),
+        lpParameters: PCWSTR(w_params.as_ptr()),
+        lpDirectory: PCWSTR(w_dir.as_ptr()),
+        nShow: w32::SW_HIDE,
+        ..Default::default()
+    };
+    let ok = unsafe { w32::ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        return Err(unsafe { w32::GetLastError() });
+    }
+    if !info.hProcess.is_invalid() {
+        unsafe {
+            w32::CloseHandle(info.hProcess);
+        }
+    }
+    Ok(())
+}
+
+/// 管理员工作进程专用入口：仅运行后台管道服务。
+pub fn run_worker_only() {
+    run_worker_server();
+}
+
 pub fn close_entries_smart(entries: &[AppEntry], interactive: bool, confirm_force_close: bool) -> CloseResult {
     if !worker_disabled() {
         let cmd = if !interactive {
@@ -349,6 +403,20 @@ pub fn close_entries_smart(entries: &[AppEntry], interactive: bool, confirm_forc
         };
         if let Some((closed, not_running, failed, cancelled, errors)) = try_send(cmd, entries) {
             return CloseResult { closed, not_running, failed, cancelled, errors };
+        }
+        // 有高权限进程（当前权限打不开/结束不了）且没有现成的管理员工作进程：按需走 UAC 启动一次，
+        // 用户允许后由管理员工作进程结束目标；用户取消 UAC 则回退并如实提示“需要管理员权限”。
+        if core::entries_need_elevation(entries) {
+            let retry = if wait_pipe(0) {
+                try_send_wait(cmd, entries, 2000)
+            } else if spawn_elevated_worker().is_ok() {
+                try_send_wait(cmd, entries, 8000)
+            } else {
+                None
+            };
+            if let Some((closed, not_running, failed, cancelled, errors)) = retry {
+                return CloseResult { closed, not_running, failed, cancelled, errors };
+            }
         }
     }
     core::close_entries(entries, interactive, confirm_force_close)

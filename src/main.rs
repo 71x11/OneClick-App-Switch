@@ -123,6 +123,14 @@ fn real_main() {
         }
         return;
     }
+    // 按需启动的管理员工作进程：只运行隐藏管道服务，不初始化界面与单实例
+    if args.iter().any(|a| a.eq_ignore_ascii_case("--elevated-worker")) {
+        l10n::configure(l10n::LANG_SYSTEM);
+        let cfg = config::load_config();
+        l10n::configure(&cfg.settings.language);
+        elevation::run_worker_only();
+        return;
+    }
     let mut auto_start = false;
     let mut ui_mode = false;
     let mut cmd_args: Vec<String> = Vec::new();
