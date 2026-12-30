@@ -3,7 +3,7 @@
 use crate::config::AppEntry;
 use crate::core::{self, CloseResult, LaunchResult};
 use crate::l10n::t;
-use crate::util::{from_wide, to_wide};
+use crate::util::to_wide;
 use crate::w32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -338,10 +338,10 @@ fn launch_elevated_pending(pending: &[AppEntry], result: &mut LaunchResult) {
     merge_result(result, core::launch_entries_shell(pending));
 }
 
-pub fn launch_entries_smart(entries: &[AppEntry]) -> LaunchResult {
+pub fn launch_entries_smart(entries: &[AppEntry], focus_running: bool) -> LaunchResult {
     // 普通应用一律由当前普通权限界面进程直接启动（与桌面双击同一会话/桌面），
     // 避免被管理员工作进程或 explorer 转发带到后台不可见状态；只有需要提权的应用才交给工作进程。
-    let split = core::launch_entries_ui_split(entries, false);
+    let split = core::launch_entries_ui_split(entries, false, focus_running);
     let mut result = split.result;
     launch_elevated_pending(&split.elevated_pending, &mut result);
     result
@@ -349,7 +349,7 @@ pub fn launch_entries_smart(entries: &[AppEntry]) -> LaunchResult {
 
 /// 游戏模式退出后的恢复：同样先由界面直接拉起普通应用，残留无窗口进程也会重新拉起一次
 pub fn launch_entries_for_restore_smart(entries: &[AppEntry]) -> LaunchResult {
-    let split = core::launch_entries_ui_split(entries, true);
+    let split = core::launch_entries_ui_split(entries, true, false);
     let mut result = split.result;
     launch_elevated_pending(&split.elevated_pending, &mut result);
     result
@@ -687,49 +687,78 @@ fn signal_ui_show() {
     }
 }
 
-fn launch_medium_ui(auto_start: bool) -> Result<String, String> {
+fn launch_medium_ui(auto_start: bool) -> Result<(), String> {
     let exe_path = core::current_exe_path();
-    let shortcut = format!("{}\\OneClickAppSwitch_ui_{}.lnk", std::env::temp_dir().to_string_lossy(), crate::util::guid_new());
-    let args = if auto_start { "--ui --autostart" } else { "--ui" };
-    core::create_shortcut(&shortcut, &exe_path, args, &crate::util::parent_dir(&exe_path)).map_err(|_| t("无法创建界面启动快捷方式"))?;
-
-    let mut win_dir = vec![0u16; 520];
-    let n = unsafe { w32::GetWindowsDirectoryW(windows::core::PWSTR(win_dir.as_mut_ptr()), 520) };
-    let win_dir_s = if n > 0 { from_wide(&win_dir[..n as usize]) } else { "C:\\Windows".to_string() };
-    let cmdline = format!("\"{}\\explorer.exe\" \"{}\"", win_dir_s, shortcut);
+    if exe_path.is_empty() {
+        return Err(t("找不到程序自身路径"));
+    }
+    let workdir = crate::util::parent_dir(&exe_path);
+    let w_exe = to_wide(&exe_path);
+    let w_dir = to_wide(&workdir);
+    let cmdline = if auto_start {
+        format!("\"{}\" --ui --autostart", exe_path)
+    } else {
+        format!("\"{}\" --ui", exe_path)
+    };
     let mut cmd_w = to_wide(&cmdline);
-    let mut si: windows::Win32::System::Threading::STARTUPINFOW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32;
-    let mut pi: windows::Win32::System::Threading::PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        w32::CreateProcessW(
-            PCWSTR::null(),
+
+    unsafe {
+        // 用桌面外壳 explorer.exe 的普通权限令牌启动界面，得到与桌面双击一致的普通权限进程；
+        // 不能再通过 explorer.exe 打开临时快捷方式转发（从管理员进程调用只会弹出文件资源管理器窗口，界面起不来）。
+        let shell = w32::GetShellWindow();
+        if shell.0.is_null() {
+            return Err(t("无法获取桌面外壳窗口"));
+        }
+        let mut explorer_pid: u32 = 0;
+        w32::GetWindowThreadProcessId(shell, &mut explorer_pid);
+        if explorer_pid == 0 {
+            return Err(t("无法获取桌面外壳进程"));
+        }
+        let hp = w32::OpenProcess(w32::PROCESS_QUERY_LIMITED_INFORMATION, 0, explorer_pid);
+        if hp.0.is_null() {
+            return Err(t("无法打开桌面外壳进程"));
+        }
+        let mut token = HANDLE::default();
+        // TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY
+        let ok_tok = w32::OpenProcessToken(hp, 0x0002 | 0x0008 | 0x0001, &mut token) != 0;
+        w32::CloseHandle(hp);
+        if !ok_tok {
+            return Err(t("无法读取桌面外壳令牌"));
+        }
+        let mut dup = HANDLE::default();
+        // MAXIMUM_ALLOWED, SecurityImpersonation(2), TokenPrimary(1)
+        let ok_dup = w32::DuplicateTokenEx(token, 0x0200_0000, std::ptr::null(), 2, 1, &mut dup) != 0;
+        w32::CloseHandle(token);
+        if !ok_dup {
+            return Err(t("无法创建普通权限令牌"));
+        }
+
+        let mut si: windows::Win32::System::Threading::STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32;
+        si.dwFlags = windows::Win32::System::Threading::STARTUPINFOW_FLAGS(w32::STARTF_USESHOWWINDOW);
+        si.wShowWindow = w32::SW_SHOWNORMAL as u16;
+        let mut pi: windows::Win32::System::Threading::PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = w32::CreateProcessWithTokenW(
+            dup,
+            0x0000_0001, // LOGON_WITH_PROFILE
+            PCWSTR(w_exe.as_ptr()),
             windows::core::PWSTR(cmd_w.as_mut_ptr()),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
             0,
             std::ptr::null(),
-            PCWSTR::null(),
+            PCWSTR(w_dir.as_ptr()),
             &si,
             &mut pi,
-        ) != 0
-    };
-    if !ok {
-        let _ = std::fs::remove_file(&shortcut);
-        return Err(t("无法启动普通权限界面"));
-    }
-    unsafe {
+        ) != 0;
+        let err = w32::GetLastError();
+        w32::CloseHandle(dup);
+        if !ok {
+            return Err(format!("{}（错误码 {}）", t("无法启动普通权限界面"), err));
+        }
         w32::WaitForSingleObject(pi.hProcess, 1500);
         w32::CloseHandle(pi.hProcess);
         w32::CloseHandle(pi.hThread);
     }
-    let sc = shortcut.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(8));
-        let _ = std::fs::remove_file(&sc);
-    });
-    Ok(shortcut)
+    Ok(())
 }
 
 /// 管理员进程入口：尝试作为隐藏工作进程运行；返回 false 表示应退回直接显示界面。
@@ -748,17 +777,11 @@ pub fn try_run_elevated_host(args: &[String]) -> bool {
             return true;
         }
         // 首次创建：自己持有互斥体，结束时关闭句柄即可释放
-        let shortcut = match launch_medium_ui(auto_start) {
-            Ok(s) => Some(s),
-            Err(_) => {
-                w32::CloseHandle(mutex);
-                return false;
-            }
-        };
-        run_worker_server();
-        if let Some(s) = shortcut {
-            let _ = std::fs::remove_file(s);
+        if launch_medium_ui(auto_start).is_err() {
+            w32::CloseHandle(mutex);
+            return false;
         }
+        run_worker_server();
         w32::CloseHandle(mutex);
         true
     }

@@ -130,6 +130,29 @@ extern "system" {
     pub fn GetProcAddress(m: HMODULE, name: *const u8) -> *const c_void;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn DuplicateTokenEx(
+        existing_token: HANDLE,
+        desired_access: u32,
+        token_attributes: *const c_void,
+        impersonation_level: u32,
+        token_type: u32,
+        new_token: *mut HANDLE,
+    ) -> i32;
+    pub fn CreateProcessWithTokenW(
+        token: HANDLE,
+        logon_flags: u32,
+        application_name: PCWSTR,
+        command_line: PWSTR,
+        creation_flags: u32,
+        environment: *const c_void,
+        current_directory: PCWSTR,
+        startup_info: *const STARTUPINFOW,
+        process_info: *mut PROCESS_INFORMATION,
+    ) -> i32;
+}
+
 #[link(name = "version")]
 extern "system" {
     pub fn GetFileVersionInfoSizeW(path: PCWSTR, handle: *mut u32) -> u32;
@@ -182,6 +205,7 @@ extern "system" {
     pub fn GetFocus() -> HWND;
     pub fn SetFocus(hwnd: HWND) -> HWND;
     pub fn SetCursor(c: windows::Win32::UI::WindowsAndMessaging::HCURSOR) -> windows::Win32::UI::WindowsAndMessaging::HCURSOR;
+    pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
     pub fn DestroyWindow(hwnd: HWND) -> i32;
     pub fn SetWindowTextW(hwnd: HWND, text: PCWSTR) -> i32;
     pub fn GetWindowTextW(hwnd: HWND, buf: PWSTR, max: i32) -> i32;

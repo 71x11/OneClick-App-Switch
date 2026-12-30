@@ -10,7 +10,7 @@
 
 - 中文界面显示：**应用一键开关**
 - 英文界面显示：**OneClick App Switch**
-- 当前版本：**v1.11.4**
+- 当前版本：**v1.11.7**
 - 运行平台：Windows 10 / 11（64 位）
 - 开源许可证：**GPL-3.0**
 
@@ -154,7 +154,7 @@ A Windows desktop utility that keeps your frequently used apps and games in one 
 
 - Chinese UI name: **应用一键开关**
 - English UI name: **OneClick App Switch**
-- Current version: **v1.11.4**
+- Current version: **v1.11.7**
 - Platform: Windows 10 / 11 (64-bit)
 - License: **GPL-3.0**
 

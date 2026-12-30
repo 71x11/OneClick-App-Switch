@@ -1,5 +1,27 @@
 应用一键开关 更新日志
 
+[1.11.7] - 2026-12-30
+- 修复通过软件关闭 InputTip 后鼠标指针仍保持 InputTip 的自定义样式、没有恢复为 Windows 原生样式的问题（管理员模式和普通模式均适用）：InputTip 是 AutoHotkey 托盘程序，只在其托盘菜单“退出”时还原系统光标；软件结束这类程序后会重新载入系统鼠标指针，让光标恢复为系统当前方案
+- 该处理按程序类型通用识别（关闭前存在 AutoHotkey 隐藏主窗口的程序），不针对 InputTip 写死，也不会在程序仍运行时误还原光标
+
+==================== English ====================
+- Fixed an issue where closing InputTip from the app left the mouse pointer in InputTip's custom cursor style instead of restoring the native Windows cursor (both normal and administrator modes): InputTip is an AutoHotkey tray app that only restores the system cursors when exited from its tray menu "Exit"; after closing such an app the app reloads the system mouse cursors so the pointer returns to the current Windows cursor scheme
+- The handling is generic (apps that have an AutoHotkey hidden main window before closing), not hard-coded to InputTip, and does not restore cursors while the app is still running
+
+[1.11.6] - 2026-12-30
+- 修复右键“以管理员身份运行”后界面打不开、只弹出一个“文档”文件资源管理器窗口的问题：管理员启动时改用桌面外壳 explorer.exe 的普通权限令牌直接创建普通权限界面进程（CreateProcessWithTokenW），不再通过 explorer.exe 打开临时快捷方式转发；界面与隐藏管理员工作进程的分工保持不变
+
+==================== English ====================
+- Fixed right-click "Run as administrator" showing only a File Explorer "Documents" window instead of starting the app UI: elevated startup now creates the standard-privilege UI process directly with a standard-privilege token duplicated from the desktop shell explorer.exe (CreateProcessWithTokenW), instead of forwarding through explorer.exe with a temporary shortcut; the standard-privilege UI and hidden elevated worker split remains unchanged
+
+[1.11.5] - 2026-12-30
+- 修复管理员模式下点击“一键打开全部”时，InputTip、Quicker、TaskbarLyrics 等已有程序的隐藏辅助窗口（AutoHotkey 脚本窗口、WPF 的“Hidden Window”）突然弹出，以及额外弹出文件资源管理器“主文件夹 / 文档”窗口的问题：管理员启动时先初始化 COM，确保“普通权限界面 + 隐藏管理员工作进程”的架构真正生效；界面进程启动应用时始终直接创建进程，不再经由 explorer.exe 转发；一键打开全部、分组打开和自动拉起只启动未运行的应用，不再把已运行应用的隐藏窗口置前
+- 单独点击某个已运行应用时仍会尝试置前，但只恢复可见窗口或看起来像正常主界面的隐藏窗口，跳过 AutoHotkey 脚本窗口、WPF 的“Hidden Window”等后台辅助窗口
+
+==================== English ====================
+- Fixed an issue in administrator mode where clicking "Open All" caused hidden helper windows of already-running apps such as InputTip, Quicker and TaskbarLyrics (AutoHotkey script window, WPF "Hidden Window") to pop up, along with extra File Explorer windows ("Home" / "Documents"): COM is now initialized before the elevated startup path, so the "standard-privilege UI + hidden elevated worker" architecture actually takes effect; the UI process now always creates app processes directly instead of forwarding through explorer.exe; Open All, group open and auto-restart only launch apps that are not running and no longer bring hidden windows of running apps to the front
+- Clicking a single already-running app still tries to bring it forward, but only restores visible windows or hidden windows that look like a real main window, skipping background helper windows such as AutoHotkey script windows and WPF "Hidden Window"
+
 [1.11.4] - 2026-12-29
 - 修复 NodeLane Island 等程序从软件启动后立即退出、却误报“已打开”的问题：读取配置时去掉 XML 空元素携带的换行和缩进空白，避免空参数变成多余的命令行参数；启动时也会再次清理参数与工作目录首尾空白，兼容已存在的旧配置
 - 修复已退出但仍被句柄留在进程快照中的“僵尸进程对象”被误判为仍在运行的问题：运行检测、进程追踪和启动校验都会排除已退出进程，不再出现“进程存活=false 但运行检测=true”的误判及随之触发的自动拉起循环

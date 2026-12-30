@@ -151,6 +151,11 @@ fn real_main() {
             i += 1;
         }
     }
+    // 管理员模式需要先用 COM 创建“普通权限界面”的临时快捷方式；
+    // 必须在 try_run_elevated_host 之前初始化 COM，否则快捷方式创建失败会退回直接以管理员身份显示界面。
+    unsafe {
+        w32::CoInitializeEx(std::ptr::null(), 0x2 /* COINIT_APARTMENTTHREADED */);
+    }
     if !ui_mode && core::is_process_elevated()
         && elevation::try_run_elevated_host(&args) {
             return;
@@ -165,10 +170,6 @@ fn real_main() {
 
     if !single_instance_check(&cmd_args) {
         return;
-    }
-
-    unsafe {
-        w32::CoInitializeEx(std::ptr::null(), 0x2 /* COINIT_APARTMENTTHREADED */);
     }
     // 在创建设备前应用“性能模式”：开启时使用 GPU 硬件渲染，关闭时使用 CPU 软件渲染
     gfx::set_performance_mode(cfg.settings.performance_mode);

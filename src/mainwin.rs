@@ -1437,7 +1437,7 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
         self.set_busy(true);
         self.start_ctx = Some(ctx);
         let hwnd = self.hwnd;
-        shell::spawn_job(hwnd, JOB_START, move || Box::new(elevation::launch_entries_smart(&entries)));
+        shell::spawn_job(hwnd, JOB_START, move || Box::new(elevation::launch_entries_smart(&entries, single)));
     }
 
     fn on_start_done(&mut self) {

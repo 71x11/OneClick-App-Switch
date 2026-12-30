@@ -605,10 +605,29 @@ fn window_is_foreground_candidate(h: HWND, allow_hidden: bool) -> bool {
             return false;
         }
         let visible = w32::IsWindowVisible(h) != 0;
-        if !visible
-            && (!allow_hidden || w32::GetWindowTextLengthW(h) == 0) {
+        if !visible {
+            if !allow_hidden || w32::GetWindowTextLengthW(h) == 0 {
                 return false;
             }
+            let mut title_buf = [0u16; 256];
+            let tn = w32::GetWindowTextW(h, PWSTR(title_buf.as_mut_ptr()), title_buf.len() as i32);
+            if tn <= 0 {
+                return false;
+            }
+            let title = from_wide(&title_buf[..tn as usize]);
+            if title.eq_ignore_ascii_case("Hidden Window") {
+                return false;
+            }
+            let mut cls_buf = [0u16; 256];
+            let cn = w32::GetClassNameW(h, PWSTR(cls_buf.as_mut_ptr()), cls_buf.len() as i32);
+            if cn > 0 {
+                let cls = from_wide(&cls_buf[..cn as usize]).to_ascii_lowercase();
+                // AutoHotkey 脚本主窗口、WPF 的隐藏辅助窗口（Hidden Window）不是应用界面，不能恢复显示。
+                if cls.starts_with("autohotkey") || cls.starts_with("hwndwrapper[") {
+                    return false;
+                }
+            }
+        }
         let mut rc = windows::Win32::Foundation::RECT::default();
         if w32::GetWindowRect(h, &mut rc) == 0 {
             return false;
@@ -688,17 +707,20 @@ pub struct LaunchSplit {
 }
 
 pub fn launch_entries(entries: &[AppEntry]) -> LaunchResult {
-    launch_entries_core(entries, false, true, false).result
+    launch_entries_core(entries, false, true, true, false).result
 }
 
 /// 界面进程启动应用：普通应用由当前会话直接启动；遇到需要提权的应用先收集起来，不阻塞界面等 UAC。
-pub fn launch_entries_ui_split(entries: &[AppEntry], restore_mode: bool) -> LaunchSplit {
-    launch_entries_core(entries, restore_mode, false, false)
+/// `focus_running` 只在用户单独点击某个已运行应用时打开；一键打开全部 / 分组打开 / 自动拉起不抢焦点。
+pub fn launch_entries_ui_split(entries: &[AppEntry], restore_mode: bool, focus_running: bool) -> LaunchSplit {
+    // 界面进程始终直接创建进程，不再经由 explorer.exe 转发：管理员模式下界面是普通权限进程，
+    // 直接启动即可；同时避免 explorer.exe 在提权环境里额外弹出文件资源管理器窗口。
+    launch_entries_core(entries, restore_mode, false, true, focus_running)
 }
 
 /// 管理员工作进程启动应用：自身已是管理员权限，直接创建进程，避免再走 explorer 绕回错误桌面。
 pub fn launch_entries_elevated_direct(entries: &[AppEntry]) -> LaunchResult {
-    launch_entries_core(entries, false, true, true).result
+    launch_entries_core(entries, false, true, true, false).result
 }
 
 fn launch_precheck(entry: &AppEntry) -> Option<String> {
@@ -759,7 +781,7 @@ pub fn launch_entries_shell(entries: &[AppEntry]) -> LaunchResult {
     result
 }
 
-fn launch_entries_core(entries: &[AppEntry], restore_mode: bool, allow_shell_fallback: bool, force_direct: bool) -> LaunchSplit {
+fn launch_entries_core(entries: &[AppEntry], restore_mode: bool, allow_shell_fallback: bool, force_direct: bool, focus_running: bool) -> LaunchSplit {
     let mut out = LaunchSplit::default();
     let delegate_to_explorer = !force_direct && should_launch_through_explorer();
     let mut used_explorer = false;
@@ -783,7 +805,7 @@ fn launch_entries_core(entries: &[AppEntry], restore_mode: bool, allow_shell_fal
         if entry_running(entry) {
             let has_window = entry_has_visible_window(entry);
             if !restore_mode || has_window {
-                if !restore_mode && bring_entry_to_front(entry) {
+                if !restore_mode && focus_running && bring_entry_to_front(entry) {
                     out.result.focused += 1;
                 }
                 out.result.skipped += 1;
@@ -1230,6 +1252,27 @@ fn post_close_all_windows(pid: u32) -> bool {
     posted
 }
 
+/// 进程是否带有 AutoHotkey 的隐藏主窗口（编译后的 AHK 脚本，例如会全局替换鼠标指针的 InputTip）。
+fn process_has_autohotkey_window(pid: u32) -> bool {
+    for h in collect_windows_of_pid(pid) {
+        let mut buf = [0u16; 128];
+        let n = unsafe { w32::GetClassNameW(h, PWSTR(buf.as_mut_ptr()), buf.len() as i32) };
+        if n > 0 {
+            let cls = from_wide(&buf[..n as usize]).to_ascii_lowercase();
+            if cls.starts_with("autohotkey") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 重新载入系统鼠标指针。部分托盘小工具（如 AutoHotkey 编写的 InputTip）通过 SetSystemCursor
+/// 全局替换了系统光标，只在托盘菜单“退出”里手动还原；被强制结束后光标的修改仍留在系统里。
+fn restore_system_cursors() -> bool {
+    unsafe { w32::SystemParametersInfoW(0x0057 /* SPI_SETCURSORS */, 0, std::ptr::null_mut(), 0) != 0 }
+}
+
 struct CloseGroup {
     entry: AppEntry,
     handles: Vec<ProcHandle>,
@@ -1237,6 +1280,8 @@ struct CloseGroup {
     unopenable_pids: Vec<u32>,
     had_process: bool,
     cancelled: bool,
+    /// 关闭前存在 AutoHotkey 的隐藏主窗口（其脚本可能在退出时忘了还原系统光标）
+    had_ahk_window: bool,
 }
 
 /// 重新扫描该条目的主进程与整棵进程树，把新出现的子孙进程也纳入追踪
@@ -1318,11 +1363,13 @@ pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_clos
             unopenable_pids: Vec::new(),
             had_process: false,
             cancelled: false,
+            had_ahk_window: false,
         })
         .collect();
 
     for g in &mut groups {
         close_rescan_group(g);
+        g.had_ahk_window = g.handles.iter().any(|h| h.alive() && process_has_autohotkey_window(h.pid));
     }
 
     // 第一轮：向整棵进程树的所有窗口发送正常关闭消息，并在等待期间持续补扫新出现的子进程
@@ -1563,6 +1610,20 @@ pub fn close_entries(entries: &[AppEntry], interactive: bool, confirm_force_clos
                 continue;
             }
             close_rescan_group(g);
+        }
+    }
+
+    // 针对 AutoHotkey 编写的托盘工具（典型如 InputTip）：它们的“还原系统鼠标指针”绑定在托盘菜单的
+    // 退出回调里，程序收不到这个回调就被结束时会留下被替换的系统光标。确认进程已退出后重新载入系统光标。
+    let need_restore_cursors = groups.iter().any(|g| {
+        !g.cancelled
+            && g.had_ahk_window
+            && g.handles.iter().all(|h| !h.alive())
+            && g.unopenable_pids.is_empty()
+    });
+    if need_restore_cursors {
+        if restore_system_cursors() {
+            crate::diag::log("已重新载入系统鼠标指针（关闭了会修改系统光标的 AutoHotkey 托盘程序）");
         }
     }
 
