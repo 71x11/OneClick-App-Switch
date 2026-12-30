@@ -134,6 +134,9 @@ pub struct Ui {
     pub hover_id: Option<u64>,
     pub cursor: CursorKind,
     pub cursor_set: bool,
+    /// 上一次真正调用 SetCursor 设置的光标类型；仅在类型变化或重新进入窗口时更新，
+    /// 避免悬停动画逐帧重设同一光标导致系统动画光标（.ani）动画被反复打断而抖动
+    pub applied_cursor: Option<CursorKind>,
     /// 是否有模态弹窗覆盖（覆盖后主界面不响应输入）
     pub blocked: bool,
     // 动画
@@ -142,6 +145,9 @@ pub struct Ui {
     last_tick: Instant,
     dt: f32,
     pub animating: bool,
+    /// 当前帧是否存在需要 60fps 流畅度的动画（入场、过渡、滚动、提示条等）；
+    /// 仅悬停呼吸动画时可降到约 30fps，减少整窗持续重绘的 CPU/GPU 占用
+    fast_anim: bool,
     // 滚动
     scrolls: HashMap<u64, ScrollState>,
     /// 当前滚动区命中裁剪：裁剪区域外的内容即使绘制出来（或绘制被裁剪）也不响应鼠标
@@ -157,6 +163,9 @@ pub struct Ui {
     pub theme_is_acrylic: bool,
     /// 减少动效：跳过悬停呼吸、按压缩放、平滑滚动、淡入淡出等动画
     pub reduce_motion: bool,
+    /// 本帧登记的所有“鼠标悬停会改变外观/光标”的区域（逻辑坐标）。
+    /// 下一次鼠标移动时先比较新旧位置命中的区域集合，集合没变就不必整窗重绘。
+    hot_rects: Vec<Rect>,
 }
 
 impl Ui {
@@ -184,12 +193,14 @@ impl Ui {
             hover_id: None,
             cursor: CursorKind::Arrow,
             cursor_set: false,
+            applied_cursor: None,
             blocked: false,
             anims: HashMap::new(),
             hover_since: HashMap::new(),
             last_tick: Instant::now(),
             dt: 0.016,
             animating: false,
+            fast_anim: false,
             scrolls: HashMap::new(),
             hit_clip_stack: Vec::new(),
             tip_candidate: None,
@@ -200,6 +211,7 @@ impl Ui {
             tip_alpha: 0.0,
             theme_is_acrylic: false,
             reduce_motion: false,
+            hot_rects: Vec::new(),
         })
     }
 
@@ -216,15 +228,42 @@ impl Ui {
         self.dt = dt.clamp(0.0, 0.08);
         self.last_tick = now;
         self.animating = false;
+        self.fast_anim = false;
         self.hover_id = None;
         self.tip_candidate = None;
         self.hit_clip_stack.clear();
+        self.hot_rects.clear();
         self.cursor = CursorKind::Arrow;
         self.cursor_set = false;
         unsafe {
-            self.window_active = crate::w32::GetForegroundWindow() == self.hwnd;
+            let active = crate::w32::GetForegroundWindow() == self.hwnd;
+            if active != self.window_active {
+                self.applied_cursor = None;
+            }
+            self.window_active = active;
         }
         self.gfx.begin(clear);
+    }
+
+    /// 入场缩放淡入（按 60fps 标记为需要正常帧率的动画）
+    pub fn entrance_scale_alpha(&mut self, now: u64, t0: u64, reduce: bool) -> (f32, f32) {
+        let mut anim = false;
+        let (es, eo) = entrance_scale_alpha(now, t0, reduce, &mut anim);
+        if anim {
+            self.request_anim();
+        }
+        (es, eo)
+    }
+
+    /// 标记本帧有需要正常帧率的动画（区别于可以降帧的悬停呼吸动画）
+    pub fn request_anim(&mut self) {
+        self.animating = true;
+        self.fast_anim = true;
+    }
+
+    /// 本帧结束后：是否仍有需要 60fps 的动画（仅悬停呼吸时为 false）
+    pub fn fast_anim_active(&self) -> bool {
+        self.animating && self.fast_anim
     }
 
     pub fn end_frame(&mut self) -> bool {
@@ -251,7 +290,7 @@ impl Ui {
             self.tip_pos = self.mouse;
             let elapsed = now.saturating_sub(self.tip_since);
             if elapsed < delay {
-                self.animating = true;
+                self.request_anim();
             } else if reduce {
                 self.tip_alpha = 1.0;
                 self.draw_tooltip(1.0);
@@ -260,7 +299,7 @@ impl Ui {
                 let a = ease_out_cubic(p);
                 self.tip_alpha = a;
                 if p < 1.0 {
-                    self.animating = true;
+                    self.request_anim();
                 }
                 self.draw_tooltip(a);
             }
@@ -275,7 +314,7 @@ impl Ui {
                     self.tip_alpha = 0.0;
                     self.tip_id = None;
                 } else {
-                    self.animating = true;
+                    self.request_anim();
                     self.draw_tooltip(self.tip_alpha);
                 }
             }
@@ -360,7 +399,36 @@ impl Ui {
 
     // ---------------- 命中与按压 ----------------
 
-    pub fn hover(&self, r: Rect) -> bool {
+    /// 登记一个对悬停敏感的区域（手动 contains 命中的控件也用它参与鼠标移动判定）
+    pub fn mark_hot(&mut self, r: Rect) {
+        self.hot_rects.push(r);
+    }
+
+    /// 当前是否已有待显示/正在显示的悬停提示（提示位置跟随鼠标，需要正常重绘）
+    pub fn tip_active(&self) -> bool {
+        self.tip_id.is_some()
+    }
+
+    /// 上一次完整绘制时登记过悬停区域吗（首帧之前为空，不能跳过重绘）
+    pub fn hot_ready(&self) -> bool {
+        !self.hot_rects.is_empty()
+    }
+
+    /// 某个鼠标位置命中的悬停区域集合指纹：集合不变，外观/光标就不会变
+    pub fn hot_signature(&self, x: f32, y: f32) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (i, r) in self.hot_rects.iter().enumerate() {
+            if r.contains(x, y) {
+                h ^= (i as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                h = h.wrapping_mul(0x100000001b3);
+                h = h.rotate_left(17);
+            }
+        }
+        h
+    }
+
+    pub fn hover(&mut self, r: Rect) -> bool {
+        self.hot_rects.push(r);
         if self.blocked || !self.mouse_inside || !self.window_active {
             return false;
         }
@@ -402,7 +470,8 @@ impl Ui {
         let ease = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
         let s = 1.0 + (hover_scale - 1.0) * ease;
         self.anims.insert(id, s);
-        self.animating = true;
+        // 悬停呼吸动画保持屏幕刷新率（60fps）满帧播放
+        self.request_anim();
         s
     }
 
@@ -440,7 +509,7 @@ impl Ui {
         let k = 1.0 - (-self.dt / tau).exp();
         let nv = v + (target - v) * k;
         self.anims.insert(id, nv);
-        self.animating = true;
+        self.request_anim();
         nv
     }
 
@@ -506,7 +575,25 @@ impl Ui {
         // 悬停/按下的明暗变化也做平滑过渡，避免颜色瞬间跳变
         let dim_target = if !enabled { 0.5 } else if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
         let op = self.anim_to(id ^ 0x9E37_79B9_7F4A_7C15, dim_target, 0.055);
+        let hv = match kind {
+            BtnKind::Icon => self.anim_to(id ^ 0x1C0_9F00, if enabled && hovered { 1.0 } else { 0.0 }, 0.065),
+            BtnKind::Plain => self.anim_to(id ^ 0x0F1A_1A00, if enabled && hovered { 1.0 } else { 0.0 }, 0.065),
+            _ => 0.0,
+        };
 
+        self.paint_button_std(theme, rect, label, kind, icon, enabled, s, op, hv);
+        if let Some(tp) = tooltip {
+            if hovered {
+                self.tip(id, true, tp);
+            }
+        }
+        if !hovered {
+            self.press_scale(id, false, 1.0);
+        }
+        clicked
+    }
+
+    fn paint_button_std(&mut self, theme: &Theme, rect: Rect, label: &str, kind: BtnKind, icon: BtnIcon, enabled: bool, s: f32, op: f32, hv: f32) {
         self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
         match kind {
             BtnKind::Primary | BtnKind::PrimarySmall => {
@@ -600,8 +687,6 @@ impl Ui {
                 self.gfx.draw_text_in(rect, label, 12.0, 600, fg, HAlign::Center, VAlign::Center, false, false);
             }
             BtnKind::Icon => {
-                let hv_target = if enabled && hovered { 1.0 } else { 0.0 };
-                let hv = self.anim_to(id ^ 0x1C0_9F00, hv_target, 0.065);
                 let fg_base = if !enabled { theme::rgb(148, 163, 184) } else { theme::blend(theme::rgb(220, 38, 38), theme::rgb(148, 163, 184), hv) };
                 let fg = if !enabled { theme::with_a(fg_base, 40) } else { fg_base };
                 if hv > 0.01 {
@@ -610,8 +695,6 @@ impl Ui {
                 self.gfx.draw_text_in(rect, label, 14.0, 600, fg, HAlign::Center, VAlign::Center, false, false);
             }
             BtnKind::Plain => {
-                let hv_target = if enabled && hovered { 1.0 } else { 0.0 };
-                let hv = self.anim_to(id ^ 0x0F1A_1A00, hv_target, 0.065);
                 let col = if !enabled {
                     theme::TEXT_TERTIARY
                 } else {
@@ -627,15 +710,6 @@ impl Ui {
             }
         }
         self.gfx.pop_transform();
-        if let Some(tp) = tooltip {
-            if hovered {
-                self.tip(id, true, tp);
-            }
-        }
-        if !hovered {
-            self.press_scale(id, false, 1.0);
-        }
-        clicked
     }
 
     pub fn tab_button(&mut self, theme: &Theme, id: u64, rect: Rect, label: &str, selected: bool, enabled: bool, tooltip: Option<&str>) -> bool {
@@ -647,25 +721,29 @@ impl Ui {
         self.claim(id, hovered);
         let clicked = enabled && self.release_pending && self.press_target == Some(id) && self.hover(rect);
         let s = self.press_scale(id, hovered, 1.035);
-        self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
         // 标签选中与悬停状态平滑过渡，不再瞬间切换底色和文字颜色
         let sel = self.anim_to(id ^ 0x51ED_7AB1, if selected { 1.0 } else { 0.0 }, 0.065);
         let hov = self.anim_to(id ^ 0x7A3C_9B22, if hovered && !selected { 1.0 } else { 0.0 }, 0.07);
         let base = theme::blend(theme::rgb(244, 247, 251), theme::WHITE, hov);
         let c0 = theme::blend(theme.accent, base, sel);
         let c1 = theme::blend(theme.accent_grad_end, base, sel);
-        self.gfx.fill_linear_gradient(rect, 10.0, (rect.x, rect.y), (rect.right(), rect.bottom()), &[(0.0, c0), (1.0, c1)]);
         let bd = theme::blend(theme.accent, theme::rgb(217, 225, 236), sel);
-        self.gfx.stroke_round_rect(rect, 10.0, bd, 1.0);
         let txt = theme::blend(theme::WHITE, theme::rgb(51, 65, 85), sel);
-        self.gfx.draw_text_in(rect, label, 12.0, 600, txt, HAlign::Center, VAlign::Center, false, false);
-        self.gfx.pop_transform();
+        self.paint_tab_body(rect, label, c0, c1, bd, txt, s);
         if let Some(tp) = tooltip {
             if hovered {
                 self.tip(id, true, tp);
             }
         }
         clicked
+    }
+
+    fn paint_tab_body(&mut self, rect: Rect, label: &str, c0: Color, c1: Color, bd: Color, txt: Color, s: f32) {
+        self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
+        self.gfx.fill_linear_gradient(rect, 10.0, (rect.x, rect.y), (rect.right(), rect.bottom()), &[(0.0, c0), (1.0, c1)]);
+        self.gfx.stroke_round_rect(rect, 10.0, bd, 1.0);
+        self.gfx.draw_text_in(rect, label, 12.0, 600, txt, HAlign::Center, VAlign::Center, false, false);
+        self.gfx.pop_transform();
     }
 
     fn draw_btn_icon(&mut self, icon: BtnIcon, r: Rect, color: Color) {
@@ -862,13 +940,14 @@ impl Ui {
             self.press_target = None;
         }
         // 平滑滚动（减少动效时直接跳到目标位置）
+        let mut need_fast_anim = false;
         let diff = st.target - st.cur;
         if self.reduce_motion {
             st.cur = st.target;
         } else if diff.abs() > 0.20 {
             let k = 1.0 - (-self.dt / 0.068).exp();
             st.cur += diff * k;
-            self.animating = true;
+            need_fast_anim = true;
         } else {
             st.cur = st.target;
         }
@@ -879,10 +958,13 @@ impl Ui {
             want_alpha
         } else {
             let k = 1.0 - (-self.dt / 0.16).exp();
-            self.animating = true;
+            need_fast_anim = true;
             cur_alpha + (want_alpha - cur_alpha) * k
         };
         let off = st.cur;
+        if need_fast_anim {
+            self.request_anim();
+        }
         let st = self.scrolls.get_mut(&id).unwrap();
         st.alpha = na;
         // 滚动条几何（用于绘制与命中）
@@ -891,6 +973,7 @@ impl Ui {
         st.last_thumb = thumb;
         // 命中滚动条（不依赖是否可见：鼠标移到右侧条区域即显示）
         let hit_bar = expand_rect(bar, 4.0);
+        self.hot_rects.push(hit_bar);
         let hover_bar = self.mouse_inside && hit_bar.contains(self.mouse.0, self.mouse.1);
         let st = self.scrolls.get_mut(&id).unwrap();
         st.bar_hover = hover_bar && st.max > 0.0;
@@ -940,7 +1023,7 @@ impl Ui {
                 st.cur = pos * max;
                 st.target = st.cur;
                 st.last_active = now_ms();
-                self.animating = true;
+                self.request_anim();
             }
         }
         self.gfx.push_clip(area);
@@ -1047,6 +1130,16 @@ impl Ui {
         let pressed = self.press_target == Some(id) && self.lbutton_down && hovered;
         let dim_target = if !enabled { 0.5 } else if pressed { 0.78 } else if hovered { 0.9 } else { 1.0 };
         let op = self.anim_to(id ^ 0x9E37_79B9_7F4A_7C15, dim_target, 0.055);
+        self.paint_button_ex_body(theme, rect, label, fs, kind, icon, enabled, s, op);
+        if hovered {
+            if let Some(t) = tooltip {
+                self.tip(id, true, t);
+            }
+        }
+        clicked
+    }
+
+    fn paint_button_ex_body(&mut self, theme: &Theme, rect: Rect, label: &str, fs: f32, kind: BtnKind, icon: BtnIcon, enabled: bool, s: f32, op: f32) {
         self.gfx.push_scale_about(rect.cx(), rect.cy(), s);
         match kind {
             BtnKind::Primary | BtnKind::PrimarySmall => {
@@ -1100,12 +1193,6 @@ impl Ui {
             }
         }
         self.gfx.pop_transform();
-        if hovered {
-            if let Some(t) = tooltip {
-                self.tip(id, true, t);
-            }
-        }
-        clicked
     }
 }
 

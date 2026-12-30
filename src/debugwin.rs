@@ -189,6 +189,7 @@ impl DebugState {
         count(mainwin::debug_show_toast(true), &mut ok, &mut skipped, &mut first_err);
         count(mainwin::debug_tray_balloon(false), &mut ok, &mut skipped, &mut first_err);
         count(mainwin::debug_tray_balloon(true), &mut ok, &mut skipped, &mut first_err);
+        count(mainwin::debug_simulate_update_found(), &mut ok, &mut skipped, &mut first_err);
         count(mainwin::debug_simulate_task(DebugTaskKind::Timed, false, false), &mut ok, &mut skipped, &mut first_err);
         count(mainwin::debug_simulate_task(DebugTaskKind::Timed, true, false), &mut ok, &mut skipped, &mut first_err);
         count(mainwin::debug_simulate_task(DebugTaskKind::Process, false, false), &mut ok, &mut skipped, &mut first_err);
@@ -249,7 +250,7 @@ impl DebugState {
         shell::draw_glow(&mut self.ui, &theme, w - 60.0, 30.0, 210.0, theme.glow1);
         shell::draw_glow(&mut self.ui, &theme, 30.0, h - 20.0, 180.0, theme.glow2);
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let cap_title = t("调试模式");
         match shell::caption(&mut self.ui, hwnd, &cap_title, true, maximized, theme::TEXT_SECONDARY) {
@@ -306,9 +307,9 @@ impl DebugState {
         let c1_head = lh15 + 4.0 + self.desc_h(&c1_desc, 12.0, 400, iw);
         let h1 = 14.0 + c1_head + 12.0 + 36.0 + BTN_GAP + BTN_H + 16.0;
 
-        let c2_desc = t("模拟应用内 toast、系统托盘气泡和启动失败错误对话框，检查通知开关、提示样式与置顶行为");
+        let c2_desc = t("模拟应用内 toast、系统托盘气泡、后台发现更新时的系统通知提醒与启动失败错误对话框，检查通知开关、提示样式与置顶行为");
         let c2_head = lh15 + 4.0 + self.desc_h(&c2_desc, 12.0, 400, iw);
-        let h2 = 14.0 + c2_head + 12.0 + BTN_H * 3.0 + BTN_GAP * 2.0 + 16.0;
+        let h2 = 14.0 + c2_head + 12.0 + BTN_H * 4.0 + BTN_GAP * 3.0 + 16.0;
 
         let c3_desc = t("模拟定时 / 进程触发任务与进程掉线自动拉起；安全模拟只计算并提示将执行什么，真实执行才会实际启动或关闭应用");
         let c3_head = lh15 + 4.0 + self.desc_h(&c3_desc, 12.0, 400, iw);
@@ -384,6 +385,7 @@ impl DebugState {
                 let b2 = Rect::new(ix, by + BTN_H + BTN_GAP, bw, BTN_H);
                 let b3 = Rect::new(ix + bw + BTN_GAP, by + BTN_H + BTN_GAP, bw, BTN_H);
                 let b4 = Rect::new(ix, by + (BTN_H + BTN_GAP) * 2.0, iw, BTN_H);
+                let b5 = Rect::new(ix, by + (BTN_H + BTN_GAP) * 3.0, iw, BTN_H);
                 if self.ui.button_ex(&theme, ui::wid("dbg_toast_ok"), b0, &t("普通通知（应用内 toast）"), 12.5, BtnKind::Secondary, BtnIcon::None, true, Some(&t("模拟启动成功、自动拉起等普通提示；主窗口在后台时会按真实逻辑转为托盘气泡"))) {
                     let r = mainwin::debug_show_toast(false);
                     self.apply_result(r);
@@ -402,6 +404,10 @@ impl DebugState {
                 }
                 if self.ui.button_ex(&theme, ui::wid("dbg_error_dialog"), b4, &t("模拟启动失败错误弹窗"), 12.5, BtnKind::Secondary, BtnIcon::None, true, Some(&t("走真实错误弹窗链路，检查置顶、标题、正文与关闭按钮"))) {
                     let r = mainwin::debug_show_error_dialog();
+                    self.apply_result(r);
+                }
+                if self.ui.button_ex(&theme, ui::wid("dbg_update_found"), b5, &t("模拟后台发现更新"), 12.5, BtnKind::Secondary, BtnIcon::None, true, Some(&t("模拟后台定时检查发现新版本：弹出系统通知提醒，点击通知即可打开更新窗口"))) {
+                    let r = mainwin::debug_simulate_update_found();
                     self.apply_result(r);
                 }
             }
@@ -598,7 +604,7 @@ impl DebugState {
 
         let animating = self.ui.end_frame();
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
     }
 }
 
@@ -699,8 +705,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_MOUSEMOVE => {
             with_state(|st| {
-                shell::mouse_move(hwnd, &mut st.ui, lp);
-                shell::invalidate(hwnd);
+                if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                    shell::invalidate(hwnd);
+                }
             });
             LRESULT(0)
         }

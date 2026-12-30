@@ -667,7 +667,7 @@ impl TasksState {
             self.ui.gfx.draw_text_in(inner, &text, 13.0, 400, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, true);
         }
         if ui::edit_has_focus(edit) {
-            self.ui.animating = true;
+            self.ui.request_anim();
             if (ui::now_ms() / 530).is_multiple_of(2) {
                 let idx = ui::edit_caret_index(edit);
                 let prefix = String::from_utf16_lossy(&text.encode_utf16().take(idx).collect::<Vec<u16>>());
@@ -694,7 +694,7 @@ impl TasksState {
         shell::draw_glow(&mut self.ui, &theme, w - 60.0, 30.0, 210.0, theme.glow1);
         shell::draw_glow(&mut self.ui, &theme, 30.0, h - 20.0, 180.0, theme.glow2);
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let cap_title = t("定时与触发任务");
         match shell::caption(&mut self.ui, hwnd, &cap_title, true, maximized, theme::TEXT_SECONDARY) {
@@ -1083,7 +1083,7 @@ impl TasksState {
                     let el = now.saturating_sub(s.at) as f32;
                     let a = if self.ui.reduce_motion { 1.0 } else { (el / 180.0).clamp(0.0, 1.0) };
                     if a < 1.0 {
-                        self.ui.animating = true;
+                        self.ui.request_anim();
                     }
                     let c = if s.is_error { theme::DANGER } else { theme.accent_text };
                     (s.text.clone(), c, a)
@@ -1099,7 +1099,7 @@ impl TasksState {
 
         let animating = self.ui.end_frame();
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
     }
 }
 
@@ -1199,8 +1199,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_MOUSEMOVE => {
             with_state(|st| {
-                shell::mouse_move(hwnd, &mut st.ui, lp);
-                shell::invalidate(hwnd);
+                if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                    shell::invalidate(hwnd);
+                }
             });
             LRESULT(0)
         }

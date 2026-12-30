@@ -367,9 +367,16 @@ pub fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32)
 }
 
-pub fn mouse_move(hwnd: HWND, ui: &mut Ui, lp: LPARAM) {
+/// 更新鼠标位置并返回是否需要重绘：只有进入/离开可交互悬停区域、按住拖动、
+/// 悬停提示跟随或首帧前才需要重绘；在空白静态区域移动不会触发整窗重绘。
+pub fn mouse_move(hwnd: HWND, ui: &mut Ui, lp: LPARAM) -> bool {
+    let old = ui.mouse;
+    let was_inside = ui.mouse_inside;
     let (x, y) = lparam_xy(lp);
     ui.mouse = (x / ui.scale, y / ui.scale);
+    if !ui.mouse_inside {
+        ui.applied_cursor = None;
+    }
     ui.mouse_inside = true;
     unsafe {
         let mut tme = w32::TRACKMOUSEEVENT {
@@ -380,6 +387,12 @@ pub fn mouse_move(hwnd: HWND, ui: &mut Ui, lp: LPARAM) {
         };
         w32::TrackMouseEvent(&mut tme);
     }
+    let new = ui.mouse;
+    !was_inside
+        || ui.lbutton_down
+        || ui.tip_active()
+        || !ui.hot_ready()
+        || ui.hot_signature(old.0, old.1) != ui.hot_signature(new.0, new.1)
 }
 
 pub fn mouse_down(ui: &mut Ui, lp: LPARAM) {
@@ -443,13 +456,16 @@ pub fn frame_interval_ms() -> u32 {
     ms
 }
 
-static ANIM_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// (窗口句柄, 是否需要满帧动画)；仅悬停呼吸动画时为 false，可降到约 30fps
+static ANIM_WINDOWS: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
 
-fn register_anim_window(hwnd: HWND) {
+fn register_anim_window(hwnd: HWND, fast: bool) {
     let raw = hwnd.0 as isize;
     if let Ok(mut list) = ANIM_WINDOWS.lock() {
-        if !list.contains(&raw) {
-            list.push(raw);
+        if let Some(item) = list.iter_mut().find(|(x, _)| *x == raw) {
+            item.1 = fast;
+        } else {
+            list.push((raw, fast));
         }
     }
 }
@@ -457,7 +473,7 @@ fn register_anim_window(hwnd: HWND) {
 fn unregister_anim_window(hwnd: HWND) {
     let raw = hwnd.0 as isize;
     if let Ok(mut list) = ANIM_WINDOWS.lock() {
-        list.retain(|&x| x != raw);
+        list.retain(|(x, _)| *x != raw);
     }
 }
 
@@ -466,36 +482,38 @@ pub fn stop_anim_window(hwnd: HWND) {
     unregister_anim_window(hwnd);
 }
 
-pub fn update_anim_timer(hwnd: HWND, animating: bool, flag: &mut bool) {
+pub fn update_anim_timer(hwnd: HWND, animating: bool, fast: bool, flag: &mut bool) {
     if animating {
         // 幂等注册：即使隐藏期间状态标记因重入而没有重置，恢复后也能确保窗口回到动画队列
         *flag = true;
-        register_anim_window(hwnd);
+        register_anim_window(hwnd, fast);
     } else {
         *flag = false;
         unregister_anim_window(hwnd);
     }
 }
 
-/// 收集当前可见且未最小化的动画窗口。
-fn active_anim_targets() -> Vec<HWND> {
-    let mut list = match ANIM_WINDOWS.lock() {
-        Ok(l) => l,
-        Err(_) => return Vec::new(),
-    };
-    list.retain(|&raw| unsafe { w32::IsWindow(HWND(raw as *mut c_void)) != 0 });
-    list.iter()
-        .filter_map(|&raw| {
+/// 收集当前可见且未最小化的动画窗口，以及它们是否需要满帧（60fps）。
+fn active_anim_targets() -> (Vec<HWND>, bool) {
+    let mut any_fast = false;
+    let mut targets = Vec::new();
+    if let Ok(mut list) = ANIM_WINDOWS.lock() {
+        list.retain(|(raw, _)| unsafe { w32::IsWindow(HWND(*raw as *mut c_void)) != 0 });
+        for &(raw, fast) in list.iter() {
             let h = HWND(raw as *mut c_void);
-            unsafe {
-                if w32::IsWindowVisible(h) != 0 && w32::IsIconic(h) == 0 {
-                    Some(h)
-                } else {
-                    None
-                }
+            let visible = unsafe { w32::IsWindowVisible(h) != 0 && w32::IsIconic(h) == 0 };
+            if visible {
+                targets.push(h);
+                any_fast |= fast;
             }
-        })
-        .collect()
+        }
+    }
+    (targets, any_fast)
+}
+
+/// 当前帧间隔：始终使用屏幕刷新率
+fn active_anim_interval_ms(_any_fast: bool) -> u32 {
+    frame_interval_ms().max(1)
 }
 
 /// 在主消息循环中按屏幕刷新率驱动一帧动画绘制。
@@ -504,17 +522,17 @@ fn active_anim_targets() -> Vec<HWND> {
 /// 也不依赖低优先级 WM_PAINT，保证有鼠标输入持续涌入时心电图等常驻动画仍能按帧刷新。
 /// 返回是否真正绘制了一帧。
 pub fn paint_anim_frame_if_due(last_frame: &mut std::time::Instant, active: &mut bool) -> bool {
-    let targets = active_anim_targets();
+    let (targets, any_fast) = active_anim_targets();
     if targets.is_empty() {
         *active = false;
         return false;
     }
-    let interval = std::time::Duration::from_millis(frame_interval_ms().max(1) as u64);
+    let interval = std::time::Duration::from_millis(active_anim_interval_ms(any_fast) as u64);
     if !*active || last_frame.elapsed() >= interval {
         *active = true;
         *last_frame = std::time::Instant::now();
         unsafe {
-            for h in targets {
+            for &h in &targets {
                 w32::InvalidateRect(h, std::ptr::null(), 0);
                 w32::UpdateWindow(h);
             }
@@ -529,7 +547,8 @@ pub fn anim_wait_timeout_ms(last_frame: &std::time::Instant, active: bool) -> u3
     if !active {
         return w32::INFINITE;
     }
-    let interval = std::time::Duration::from_millis(frame_interval_ms().max(1) as u64);
+    let (_, any_fast) = active_anim_targets();
+    let interval = std::time::Duration::from_millis(active_anim_interval_ms(any_fast) as u64);
     let elapsed = last_frame.elapsed();
     if elapsed >= interval {
         return 1;
@@ -540,8 +559,8 @@ pub fn anim_wait_timeout_ms(last_frame: &std::time::Instant, active: bool) -> u3
 pub const TIMER_MODAL_ANIM: usize = 2;
 
 unsafe extern "system" fn modal_anim_timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
-    let targets = active_anim_targets();
-    for h in targets {
+    let (targets, _) = active_anim_targets();
+    for &h in &targets {
         w32::InvalidateRect(h, std::ptr::null(), 0);
         w32::UpdateWindow(h);
     }
@@ -596,10 +615,17 @@ pub fn cursor_for(kind: CursorKind) -> PCWSTR {
 }
 
 pub fn apply_cursor(ui: &mut Ui) {
-    if ui.cursor_set || !ui.mouse_inside {
+    if !ui.mouse_inside {
+        ui.applied_cursor = None;
+        return;
+    }
+    // 悬停呼吸动画会持续重绘窗口，但光标类型没变时不应反复调用 SetCursor：
+    // 对 InputTip 等系统动画光标（.ani）重复重设会把动画打断，看起来像鼠标在轻微晃动。
+    if ui.cursor_set || ui.applied_cursor == Some(ui.cursor) {
         return;
     }
     ui.cursor_set = true;
+    ui.applied_cursor = Some(ui.cursor);
     unsafe {
         let hc = w32::LoadCursorW(HINSTANCE(std::ptr::null_mut()), cursor_for(ui.cursor));
         w32::SetCursor(hc);

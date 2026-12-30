@@ -220,7 +220,7 @@ impl DialogState {
         let _ = (w, h);
         shell::draw_window_background(&mut self.ui, &theme);
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let title = self.title.clone();
         let cap = shell::caption(&mut self.ui, self.hwnd, &title, false, false, theme::TEXT_SECONDARY);
@@ -252,7 +252,7 @@ impl DialogState {
         let tr = Rect::new(input_r.x + 11.0, input_r.y, input_r.w - 22.0, input_r.h);
         self.ui.gfx.draw_text_in(tr, &self.input_text, 14.0, 400, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, true);
         if focused {
-            self.ui.animating = true;
+            self.ui.request_anim();
             if (now / 530).is_multiple_of(2) {
                 let idx = ui::edit_caret_index(self.edit);
                 let prefix: String = String::from_utf16_lossy(&self.input_text.encode_utf16().take(idx).collect::<Vec<u16>>());
@@ -286,7 +286,7 @@ impl DialogState {
         let _ = self.cur_height;
         let animating = self.ui.end_frame();
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(self.hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(self.hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
         if c1 {
             self.accept();
         } else if c2 {
@@ -342,8 +342,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         },
         w32::WM_MOUSEMOVE => {
             with_state(|st| {
-                shell::mouse_move(hwnd, &mut st.ui, lp);
-                shell::invalidate(hwnd);
+                if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                    shell::invalidate(hwnd);
+                }
             });
             LRESULT(0)
         }
@@ -633,7 +634,7 @@ impl MsgState {
         let theme = self.theme.clone();
         shell::draw_window_background(&mut self.ui, &theme);
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let title = self.title.clone();
         if shell::caption(&mut self.ui, self.hwnd, &title, false, false, theme::TEXT_SECONDARY) == CapCmd::Close {
@@ -711,7 +712,7 @@ impl MsgState {
         }
         let animating = self.ui.end_frame();
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(self.hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(self.hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
         if let Some(res) = clicked {
             self.choose(res);
         }
@@ -788,8 +789,9 @@ unsafe extern "system" fn msg_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             MSG_STATE.with(|s| {
                 if let Ok(mut b) = s.try_borrow_mut() {
                     if let Some(st) = b.as_mut() {
-                        shell::mouse_move(hwnd, &mut st.ui, lp);
-                        shell::invalidate(hwnd);
+                        if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                            shell::invalidate(hwnd);
+                        }
                     }
                 }
             });
@@ -1036,6 +1038,7 @@ fn message_impl(owner: HWND, title: &str, body: &str, kind: MsgKind, buttons: Ve
     shell::invalidate(hwnd);
     // 局部模态消息循环：等待弹窗自身销毁后再把结果返回给调用方
     let mut last_frame = std::time::Instant::now();
+    let mut last_ecg = std::time::Instant::now();
     let mut anim_active = false;
     loop {
         if MSG_RESULT.with(|c| c.get()).is_some() {
@@ -1064,8 +1067,11 @@ fn message_impl(owner: HWND, title: &str, body: &str, kind: MsgKind, buttons: Ve
             break;
         }
         shell::paint_anim_frame_if_due(&mut last_frame, &mut anim_active);
+        // 弹窗是局部模态循环，主循环此时暂停；同步驱动主窗口的心电图层，避免弹出确认框时心电图停住
+        mainwin::ecg_tick_if_due(&mut last_ecg);
         if !had {
-            let wait_ms = shell::anim_wait_timeout_ms(&last_frame, anim_active);
+            let wait_ms = shell::anim_wait_timeout_ms(&last_frame, anim_active)
+                .min(mainwin::ecg_wait_timeout_ms(&last_ecg));
             unsafe {
                 w32::MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait_ms, w32::QS_ALLINPUT);
             }

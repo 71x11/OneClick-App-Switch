@@ -453,6 +453,7 @@ pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const TME_LEAVE: u32 = 0x00000002;
 pub const NIN_SELECT: u32 = 0x0400;
 pub const NIN_KEYSELECT: u32 = 0x0401;
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const MF_STRING: u32 = 0x00000000;
 pub const MF_SEPARATOR: u32 = 0x00000800;

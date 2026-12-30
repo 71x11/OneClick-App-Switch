@@ -10,7 +10,7 @@
 
 - 中文界面显示：**应用一键开关**
 - 英文界面显示：**OneClick App Switch**
-- 当前版本：**v1.11.7**
+- 当前版本：**v1.12.5**
 - 运行平台：Windows 10 / 11（64 位）
 - 开源许可证：**GPL-3.0**
 
@@ -33,7 +33,7 @@
 - **界面与外观**：支持圆角、真亚克力（毛玻璃）皮肤、主题色自定义、中英文界面、Resource Han Rounded CN 圆体字体、减少动效、高对比度、多显示器与高 DPI 适配；主窗口会记住上次关闭时的窗口大小，下次启动自动恢复；主界面提供右下角叠放通知、批量操作动画概览数字，以及可把程序拖入窗口任意位置添加的拖放提示条；删除分组、首次关闭选择、导入配置、启动失败与强制结束确认等提示框均为与主界面一致的主题化圆角弹窗，不再使用 Windows 原生消息框。
 - **启动与关闭**：以普通权限运行时，需要管理员权限的应用会正常弹出 UAC，不需要的应用直接启动；关闭应用时优先正常关闭，超时后再强制清理，并可选关闭前确认。
 - **托盘与通知**：支持关闭到托盘、托盘气泡通知、全局快捷键等。
-- **检查更新**：每天首次打开软件时自动检查一次更新，发现新版本会直接弹出更新窗口；也可以在设置页手动点击“检查更新”查询 GitHub Releases，并直接下载最新版安装包、查看进度（有多个 `.exe` 附件时会优先选择与当前程序文件名最接近的安装包；没有 `.exe` 附件时引导到发布页手动下载）。下载完成后点击“确认安装更新”，会自动安装并替换当前版本，然后重新启动软件。
+- **检查更新**：每天首次打开软件时自动检查一次更新，发现新版本会直接弹出更新窗口；软件在后台（隐藏到托盘或最小化）时每 3 小时检查一次，发现新版本会通过 Windows 系统通知提醒，点击通知即可打开更新窗口；也可以在设置页手动点击“检查更新”查询 GitHub Releases，并直接下载最新版安装包、查看进度（有多个 `.exe` 附件时会优先选择与当前程序文件名最接近的安装包；没有 `.exe` 附件时引导到发布页手动下载）。下载完成后点击“确认安装更新”，会自动安装并替换当前版本，然后重新启动软件。
 
 ### 快速上手
 
@@ -154,7 +154,7 @@ A Windows desktop utility that keeps your frequently used apps and games in one 
 
 - Chinese UI name: **应用一键开关**
 - English UI name: **OneClick App Switch**
-- Current version: **v1.11.7**
+- Current version: **v1.12.5**
 - Platform: Windows 10 / 11 (64-bit)
 - License: **GPL-3.0**
 
@@ -177,7 +177,7 @@ A Windows desktop utility that keeps your frequently used apps and games in one 
 - **UI & Appearance**: Rounded corners, true acrylic (frosted glass) skins, custom theme colors, Chinese/English UI, Resource Han Rounded CN font, reduced motion, high contrast, multi-monitor and high-DPI support. The main window remembers its size from the last time it was closed and restores it on the next launch; it also includes stacked corner toasts, animated summary numbers for batch actions, and a drag-and-drop hint bar so you can drop programs anywhere on the window to add them. Prompts such as delete-group confirmation, first-close behavior choice, config import confirmation, launch failure, and force-close confirmation are all themed rounded dialogs matching the main UI instead of native Windows message boxes.
 - **Launch & Close**: When running with normal privileges, apps that require administrator rights trigger UAC normally while others launch directly; closing prefers a graceful close first and force-cleans after a timeout, with an optional confirmation before force close.
 - **Tray & Notifications**: Close to tray, tray balloon notifications, global hotkeys, and more.
-- **Update Check**: Once per day on first launch, the app automatically checks for updates and opens the update window when a new version is available. You can also click "Check for Updates" in Settings to query GitHub Releases manually and download the latest package with a progress bar (when several `.exe` assets exist, it picks the one whose filename best matches the current executable; if no `.exe` asset exists, it directs you to the release page for manual download). After downloading, click "Confirm Update" to automatically install it, replace the current version, and restart the app.
+- **Update Check**: Once per day on first launch, the app automatically checks for updates and opens the update window when a new version is available. While running in the background (hidden to tray or minimized), it checks again every 3 hours and shows a Windows system notification when an update is available; clicking the notification opens the update window. You can also click "Check for Updates" in Settings to query GitHub Releases manually and download the latest package with a progress bar (when several `.exe` assets exist, it picks the one whose filename best matches the current executable; if no `.exe` asset exists, it directs you to the release page for manual download). After downloading, click "Confirm Update" to automatically install it, replace the current version, and restart the app.
 
 ### Quick Start
 

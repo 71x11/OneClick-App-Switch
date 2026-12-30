@@ -345,7 +345,7 @@ impl UpdateState {
         shell::draw_glow(&mut self.ui, &theme, w - 60.0, 30.0, 190.0, theme.glow1);
         shell::draw_glow(&mut self.ui, &theme, 30.0, h - 20.0, 170.0, theme.glow2);
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let cap_title = t("发现新版本");
         if shell::caption(&mut self.ui, hwnd, &cap_title, false, false, theme::TEXT_SECONDARY) == CapCmd::Close { self.request_close = true }
@@ -407,7 +407,7 @@ impl UpdateState {
                 format!("{:.0}%  {:.1} MB / {:.1} MB", f * 100.0, dl.downloaded as f64 / 1_048_576.0, tot as f64 / 1_048_576.0),
             )
         } else if self.downloading {
-            self.ui.animating = true;
+            self.ui.request_anim();
             let phase = (now % 1100) as f32 / 1100.0;
             let pulse = 0.12 + 0.38 * (phase * std::f32::consts::PI).sin().abs();
             let label = if dl.downloaded > 0 {
@@ -538,7 +538,7 @@ impl UpdateState {
 
         let animating = self.ui.end_frame();
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
     }
 }
 
@@ -658,8 +658,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_MOUSEMOVE => {
             with_state(|st| {
-                shell::mouse_move(hwnd, &mut st.ui, lp);
-                shell::invalidate(hwnd);
+                if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                    shell::invalidate(hwnd);
+                }
             });
             LRESULT(0)
         }

@@ -34,6 +34,7 @@ const TIMER_STATUS: usize = 2;
 const TIMER_TOAST: usize = 3;
 const TIMER_TRIM: usize = 4;
 const TIMER_AUTO: usize = 6;
+const TIMER_BG_UPDATE: usize = 10;
 const HOTKEY_OPEN_ALL: i32 = 101;
 const HOTKEY_CLOSE_ALL: i32 = 102;
 const EDIT_SEARCH_ID: u64 = 2001;
@@ -86,6 +87,7 @@ const JOB_GAME_CLOSE: u32 = 4;
 const JOB_GAME_OPEN: u32 = 5;
 const JOB_DAILY_UPDATE: u32 = 6;
 const JOB_TASK_PROCS: u32 = 7;
+const JOB_BG_UPDATE: u32 = 8;
 
 const TILE_COLORS: [Color; 8] = [
     Color { r: 0.231, g: 0.510, b: 0.965, a: 1.0 }, // #3B82F6
@@ -179,6 +181,14 @@ pub struct MainState {
     daily_update_check_started: bool,
     /// 每日自动检查发现的新版本，在释放 STATE 借用后弹出更新窗口
     pending_auto_update: Option<crate::update::UpdateInfo>,
+    /// 后台定时检查更新是否正在进行
+    bg_update_checking: bool,
+    /// 后台 3 小时检查更新的定时器是否已启动
+    bg_update_timer_on: bool,
+    /// 本次运行已通过系统通知提醒过的新版本号，避免同一版本每 3 小时重复打扰
+    bg_update_notified_version: Option<String>,
+    /// 已通过系统通知提醒的新版本信息；用户点击通知时打开更新窗口
+    pending_notify_update: Option<crate::update::UpdateInfo>,
     // 异步
     refresh_inflight: bool,
     refresh_pending: bool,
@@ -337,6 +347,10 @@ impl MainState {
             pending_game_restore: None,
             daily_update_check_started: false,
             pending_auto_update: None,
+            bg_update_checking: false,
+            bg_update_timer_on: false,
+            bg_update_notified_version: None,
+            pending_notify_update: None,
             t0: ui::now_ms(),
             entrance_anchor,
             drag_item: None,
@@ -767,6 +781,7 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
         let active = self.is_active_for_polling();
         core::set_background_priority(!active);
         if active {
+            self.stop_bg_update_timer();
             if !self.status_timer_on || self.status_ms != 1500 {
                 self.stop_status_timer();
                 self.start_status_timer(1500);
@@ -774,10 +789,84 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
             }
             return;
         }
+        self.start_bg_update_timer();
         self.stop_status_timer();
         let watch = (self.settings.game_mode && !self.games.is_empty()) || self.items.iter().any(|i| i.entry.auto_restart);
         if watch {
             self.start_status_timer(2200);
+        }
+    }
+
+    fn start_bg_update_timer(&mut self) {
+        if !self.bg_update_timer_on {
+            unsafe {
+                w32::SetTimer(self.hwnd, TIMER_BG_UPDATE, 3 * 60 * 60 * 1000, None);
+            }
+            self.bg_update_timer_on = true;
+        }
+    }
+
+    fn stop_bg_update_timer(&mut self) {
+        if self.bg_update_timer_on {
+            unsafe {
+                w32::KillTimer(self.hwnd, TIMER_BG_UPDATE);
+            }
+            self.bg_update_timer_on = false;
+        }
+    }
+
+    fn trigger_background_update_check(&mut self) {
+        if self.exiting || self.bg_update_checking || self.is_active_for_polling() {
+            return;
+        }
+        self.bg_update_checking = true;
+        crate::diag::log("后台定时检查更新：开始检查 GitHub 最新版本");
+        shell::spawn_job(self.hwnd, JOB_BG_UPDATE, || Box::new(crate::update::check_latest()));
+    }
+
+    fn on_bg_update_done(&mut self) {
+        if let Some(res) = shell::take_job::<Result<crate::update::UpdateInfo, String>>(self.hwnd, JOB_BG_UPDATE) {
+            self.bg_update_checking = false;
+            match *res {
+                Ok(info) => {
+                    let cur = crate::update::current_version().to_string();
+                    if crate::update::is_newer(&info.version, &cur) {
+                        crate::diag::log(&format!("后台定时检查更新：发现新版本 v{}（当前 v{}）", info.version, cur));
+                        if !self.is_active_for_polling() {
+                            self.notify_background_update(&info, &cur);
+                        }
+                    } else if crate::update::is_newer(&cur, &info.version) {
+                        crate::diag::log(&format!(
+                            "后台定时检查更新：GitHub 最新为 v{}，当前本地 v{}（本地版本更新，尚未发布）",
+                            info.version, cur
+                        ));
+                    } else {
+                        crate::diag::log(&format!("后台定时检查更新：已是最新版本（当前 v{}）", cur));
+                    }
+                }
+                Err(e) => {
+                    crate::diag::log(&format!("后台定时检查更新失败：{}", e));
+                }
+            }
+        }
+    }
+
+    fn notify_background_update(&mut self, info: &crate::update::UpdateInfo, cur: &str) {
+        if self.bg_update_notified_version.as_deref() == Some(info.version.as_str()) {
+            return;
+        }
+        let title = t("应用一键开关 - 发现新版本");
+        let msg = tf(
+            "发现新版本 v{0}（当前 v{1}），点击此通知即可打开更新窗口",
+            &[info.version.clone(), cur.to_string()],
+        );
+        if let Some(tr) = &self.tray {
+            if tr.added {
+                tr.balloon(&title, &msg, false);
+                self.bg_update_notified_version = Some(info.version.clone());
+                self.pending_notify_update = Some(info.clone());
+                crate::diag::log(&format!("后台定时检查更新：已通过系统通知提醒新版本 v{}", info.version));
+            }
         }
     }
 

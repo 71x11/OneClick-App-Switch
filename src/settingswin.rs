@@ -6,7 +6,7 @@ use crate::gfx::{HAlign, Rect, VAlign};
 use crate::l10n::{self, t, tf};
 use crate::mainwin;
 use crate::shell::{self, CapCmd};
-use crate::theme::{self, Theme};
+use crate::theme::{self, Color, Theme};
 use crate::ui::{self, BtnIcon, BtnKind, SwitchKind, Ui};
 use crate::w32;
 use std::cell::RefCell;
@@ -276,7 +276,7 @@ impl SettingsState {
         let h_backup = 14.0 + bh_h + 12.0 + 38.0 + 16.0;
 
         // 检查更新卡片
-        let udesc = t("每天首次打开软件时会自动检查一次更新，发现新版本会直接弹出更新窗口；也可以点击下方按钮手动检查并下载最新版");
+        let udesc = t("每天首次打开软件时会自动检查一次更新，发现新版本会直接弹出更新窗口；软件在后台时每 3 小时会再检查一次，有更新时通过系统通知提醒，点击通知即可打开更新窗口；也可以点击下方按钮手动检查并下载最新版");
         let uh_h = self.ui.line_h(15.0, 700) + 6.0 + self.desc_h(&udesc, 12.0, 400, iw);
         let status_for_measure = self.update_status.clone();
         let ust_h = self.desc_h(&status_for_measure, 12.0, 600, iw).max(self.ui.line_h(12.0, 600));
@@ -723,7 +723,7 @@ impl SettingsState {
         shell::draw_glow(&mut self.ui, &theme, w - 60.0, 30.0, 210.0, theme.glow1);
         shell::draw_glow(&mut self.ui, &theme, 30.0, h - 20.0, 180.0, theme.glow2);
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
         let title = t("设置");
         match shell::caption(&mut self.ui, hwnd, &title, true, maximized, theme::TEXT_SECONDARY) {
@@ -816,15 +816,12 @@ impl SettingsState {
                                 let p = ((now.saturating_sub(at)) as f32 / 260.0).clamp(0.0, 1.0);
                                 pop = 0.82 + 0.18 * ease_out_back(p);
                                 if p < 1.0 {
-                                    self.ui.animating = true;
+                                    self.ui.request_anim();
                                 }
                             }
                         }
                     }
                     let sc = scale * pop;
-                    if (sc - 1.0).abs() > 0.001 {
-                        self.ui.gfx.push_scale_about(cell.cx(), cell.cy(), sc);
-                    }
                     let selected = self.settings.theme_color.eq_ignore_ascii_case(hex);
                     let sel_amt = if reduce {
                         if selected { 1.0 } else { 0.0 }
@@ -832,20 +829,7 @@ impl SettingsState {
                         self.ui.anim_to(id ^ 0x5151_A11A, if selected { 1.0 } else { 0.0 }, 0.065)
                     };
                     let c = theme::parse_color(hex, theme.accent);
-                    // 外环与勾选标记随选中状态平滑淡入
-                    let ring = Rect::new(cell.x + 1.5, cell.y + 1.5, 33.0, 33.0);
-                    self.ui.gfx.fill_circle(ring.cx(), ring.cy(), 16.5, theme::WHITE);
-                    if sel_amt > 0.01 {
-                        self.ui.gfx.stroke_circle(ring.cx(), ring.cy(), 16.5, theme::with_a(theme::TEXT_PRIMARY, (255.0 * sel_amt) as u8), 2.0);
-                    }
-                    let dot = Rect::new(cell.x + 5.5, cell.y + 5.5, 25.0, 25.0);
-                    self.ui.gfx.fill_circle(dot.cx(), dot.cy(), 12.5, c);
-                    if sel_amt > 0.01 {
-                        self.ui.gfx.draw_glyph(dot, '\u{E73E}', 10.0, theme::with_a(theme::WHITE, (255.0 * sel_amt) as u8));
-                    }
-                    if (sc - 1.0).abs() > 0.001 {
-                        self.ui.gfx.pop_transform();
-                    }
+                    paint_swatch_body(&mut self.ui, cell, c, sel_amt, sc);
                     if hovered {
                         let tipn = t(name);
                         self.ui.tip(id, true, &tipn);
@@ -958,7 +942,7 @@ impl SettingsState {
                                 let p = ((now.saturating_sub(at)) as f32 / 260.0).clamp(0.0, 1.0);
                                 pop = 0.82 + 0.18 * ease_out_back(p);
                                 if p < 1.0 {
-                                    self.ui.animating = true;
+                                    self.ui.request_anim();
                                 }
                             }
                         }
@@ -989,7 +973,7 @@ impl SettingsState {
                             let p = ((el - 200.0) / 220.0).clamp(0.0, 1.0);
                             alpha = ui::ease_out_quart(p);
                             if p < 1.0 {
-                                self.ui.animating = true;
+                                self.ui.request_anim();
                             }
                         }
                     }
@@ -1411,7 +1395,7 @@ impl SettingsState {
         cy += dy;
         {
             let title_up = t("检查更新");
-            let udesc = t("每天首次打开软件时会自动检查一次更新，发现新版本会直接弹出更新窗口；也可以点击下方按钮手动检查并下载最新版");
+            let udesc = t("每天首次打开软件时会自动检查一次更新，发现新版本会直接弹出更新窗口；软件在后台时每 3 小时会再检查一次，有更新时通过系统通知提醒，点击通知即可打开更新窗口；也可以点击下方按钮手动检查并下载最新版");
             let desc_h = self.desc_h(&udesc, 12.0, 400, iw);
             let uh_h = lh15 + 6.0 + desc_h;
             let status_text = self.update_status.clone();
@@ -1461,7 +1445,7 @@ impl SettingsState {
                     let el = now.saturating_sub(s.at) as f32;
                     let a = if self.ui.reduce_motion { 1.0 } else { (el / 180.0).clamp(0.0, 1.0) };
                     if a < 1.0 {
-                        self.ui.animating = true;
+                        self.ui.request_anim();
                     }
                     let c = if s.is_error { theme::DANGER } else { theme.accent_text };
                     (s.text.clone(), c, a)
@@ -1477,7 +1461,7 @@ impl SettingsState {
 
         let animating = self.ui.end_frame();
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
     }
 }
 
@@ -1637,8 +1621,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_MOUSEMOVE => {
             with_state(|st| {
-                shell::mouse_move(hwnd, &mut st.ui, lp);
-                shell::invalidate(hwnd);
+                if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                    shell::invalidate(hwnd);
+                }
             });
             LRESULT(0)
         }
@@ -1763,5 +1748,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         _ => unsafe { w32::DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// 主题色色块本体绘制（主框架与悬停独立小图层共用）
+fn paint_swatch_body(ui: &mut Ui, cell: Rect, c: Color, sel_amt: f32, sc: f32) {
+    if (sc - 1.0).abs() > 0.001 {
+        ui.gfx.push_scale_about(cell.cx(), cell.cy(), sc);
+    }
+    let ring = Rect::new(cell.x + 1.5, cell.y + 1.5, 33.0, 33.0);
+    ui.gfx.fill_circle(ring.cx(), ring.cy(), 16.5, theme::WHITE);
+    if sel_amt > 0.01 {
+        ui.gfx.stroke_circle(ring.cx(), ring.cy(), 16.5, theme::with_a(theme::TEXT_PRIMARY, (255.0 * sel_amt) as u8), 2.0);
+    }
+    let dot = Rect::new(cell.x + 5.5, cell.y + 5.5, 25.0, 25.0);
+    ui.gfx.fill_circle(dot.cx(), dot.cy(), 12.5, c);
+    if sel_amt > 0.01 {
+        ui.gfx.draw_glyph(dot, '\u{E73E}', 10.0, theme::with_a(theme::WHITE, (255.0 * sel_amt) as u8));
+    }
+    if (sc - 1.0).abs() > 0.001 {
+        ui.gfx.pop_transform();
     }
 }

@@ -1,5 +1,77 @@
 应用一键开关 更新日志
 
+[1.12.5] - 2026-12-31
+- 调试模式的“通知与弹窗”卡片新增“模拟后台发现更新”按钮：自动生成一个比当前更高的模拟版本号，按真实后台更新流程发送 Windows 系统通知（标题、正文与正式通知一致）并写入运行日志，无需等到 3 小时定时触发
+- 模拟通知不受“托盘气泡通知”设置开关限制，与正式后台更新提醒保持一致；点击该通知后会走真实的点击处理链路，直接打开更新窗口（模拟版本不提供直接下载的 exe，可点击“打开下载页面”查看发布页）
+- “一键安全模拟”同步纳入该模拟项；补充相关中英文界面文案
+
+==================== English ====================
+- Added a "Simulate Background Update Found" button to the "Notifications & Dialogs" card in Debug Mode: it generates a fake newer version, sends a Windows system notification following the real background update flow (same title and body as production) and writes to the run log, without waiting for the 3-hour timer
+- The simulated notification bypasses the "Tray balloon notifications" toggle just like the real background update notification; clicking it goes through the real click handling path and opens the update window (the simulated version has no direct exe download, so "Open Download Page" can be used instead)
+- Included this simulation in "Run All Safe Simulations" and added related Chinese/English UI text
+
+[1.12.4] - 2026-12-31
+- 新增后台定时检查更新：软件在后台（隐藏到托盘或最小化）时每 3 小时自动检查一次 GitHub 最新版本，回到前台后停止后台定时检查
+- 后台检查发现新版本时，通过 Windows 原生系统通知（托盘气泡通知通道）提醒，显示新版本号与当前版本；同一版本一次运行只提醒一次，避免重复打扰
+- 点击该通知即可打开软件内更新窗口，查看版本信息并下载最新版；若更新窗口打开失败则自动回退到浏览器发布页
+- 更新设置页说明文案与中英文翻译；后台检查的开始、发现新版本、已是最新及失败情况都会写入运行日志
+
+==================== English ====================
+- Added periodic background update checks: while running in the background (hidden to tray or minimized), the app checks GitHub for the latest version every 3 hours and stops the background check when returned to the foreground
+- When an update is found in the background, a Windows native system notification (tray notification channel) shows the new and current versions; the same version is notified only once per run to avoid repeated interruption
+- Clicking the notification opens the in-app update window to view version details and download the latest version; if the update window fails to open, it falls back to the browser release page
+- Updated Settings description text and Chinese/English translations; background check start, update found, up-to-date and failure results are written to the run log
+
+[1.12.3] - 2026-12-31
+- 新增悬停区域命中过滤：每帧记录所有鼠标悬停会改变按钮高亮、列表行高亮、滚动条或光标形状的区域；鼠标在空白、面板、标题栏等静态区域移动时不再触发整窗重绘
+- 只有当鼠标真正跨入或跨出可交互区域、按住鼠标拖动，或悬停提示正在显示时才请求重绘；在按钮、色块等悬停区域内部移动时仍由悬停呼吸与过渡动画正常刷新，保持满帧流畅度
+- 主界面以及设置、应用介绍、游戏、任务、更新、调试和弹窗窗口的鼠标移动判断同步生效
+
+==================== English ====================
+- Added hover-region hit filtering: each frame records every region where hovering changes a button highlight, list row highlight, scrollbar or cursor shape; moving the mouse over blank, panel or title bar static areas no longer triggers a full-window repaint
+- A repaint is requested only when the mouse actually enters or leaves an interactive region, while dragging with the mouse button held, or while a hover tooltip is showing; movement inside a hover region is still refreshed by hover breathing and transition animations at full frame rate
+- Applies to the main window as well as Settings, About, Games, Tasks, Update, Debug and dialog windows
+
+[1.12.2] - 2026-12-30
+- 移除删除分组后的顶部撤回弹窗功能（包括倒计时蓝条与撤回按钮），恢复为原来的删除提示方式：删除分组后在右下角提示“已删除分组……（不会关闭或删除其中的软件）”
+- 清理撤回功能相关的状态、计时逻辑和文案，不影响分组删除及软件列表正常使用
+
+==================== English ====================
+- Removed the top undo prompt after deleting a group (including its countdown bar and Undo button) and restored the original deletion notification: a bottom-right toast "Deleted group ... (its apps were not closed or deleted)"
+- Cleaned up undo-related state, timer logic and strings; group deletion and app lists continue to work normally
+
+[1.12.1] - 2026-12-30
+- 删除分组后的顶部撤回提示新增显示剩余时限的蓝色进度条（与普通提示条一致），并整体向下移动一点，观感更居中舒展
+- 撤回提示的进度条约每 50ms 刷新一次，入口/退出过渡阶段仍为流畅逐帧动画，在保证蓝条平滑缩短的同时避免长时间整窗高帧率重绘
+
+==================== English ====================
+- Added a blue countdown progress bar (matching normal toasts) to the top undo prompt after deleting a group, and moved the whole prompt slightly downward for better visual balance
+- The undo prompt's progress bar refreshes about every 50 ms while entrance/exit transitions remain smooth frame-by-frame animations, keeping the bar smooth without continuously repainting the whole window at high frame rate for the full duration
+
+[1.12.0] - 2026-12-30
+- 新增删除分组后可撤回功能：在列表中删除一个分组后，软件顶部居中弹出撤回提示，保留被删分组及其原位置和其中的软件列表，10 秒内点击“撤回”即可把分组恢复到原来的位置并切回该分组（不会关闭或删除其中的软件）
+- 撤回提示带有从顶部轻盈滑入/淡入、到期前淡出上滑的过渡动画，并跟随“减少动效”设置；“撤回”按钮与其它按钮使用一致的悬停呼吸与按压缩小动效
+- 撤回提示只在入口和退出阶段刷新界面，不会在整个 10 秒内持续占用 GPU/CPU；切换中文/英文界面时同步支持对应英文文案
+
+==================== English ====================
+- Added undo after deleting a group: deleting a group from the list now shows a top-center undo prompt at the top of the app, keeping the removed group, its original position and its app list; clicking "Undo" within 10 seconds restores the group to its original position and switches back to it (apps are never closed or deleted)
+- The undo prompt has a gentle slide/fade-in from the top and a fade/slide-out before expiry, respects the "Reduce Motion" setting, and its "Undo" button shares the same hover breathing / press shrink animation as other buttons
+- The undo prompt only repaints during its entrance and exit phases instead of continuously for the full 10 seconds, and the prompt is localized in both Chinese and English
+
+[1.11.9] - 2026-12-30
+- 修复点击应用列表删除按钮弹出确认框后，主界面心电图停止波动的问题：确认弹窗使用独立的局部消息循环，期间主消息循环暂停；现在弹窗循环也会同步驱动心电图小图层，并按下一次心电图刷新时间计算等待间隔，弹窗打开期间心电图持续流动
+
+==================== English ====================
+- Fixed the ECG status line stopping after clicking the delete button in the app list and opening the confirmation dialog: the dialog runs its own local modal message loop which pauses the main loop; the dialog loop now also drives the ECG swap-chain layer and includes the next ECG refresh time in its wait timeout, so the ECG keeps animating while the dialog is open
+
+[1.11.8] - 2026-12-30
+- 修复鼠标移动到按钮上时指针不停轻微晃动的问题：按钮悬停呼吸动画持续重绘期间，软件不再每一帧重复调用 SetCursor 重设同一个光标，只在光标类型真正变化或重新进入窗口时设置一次
+- 该问题在 InputTip 等替换了系统动画光标（.ani）的环境下最明显，因为重复重设同一个动画光标会打断其播放，表现为手型指针抖动；修复后所有自绘窗口统一受益
+
+==================== English ====================
+- Fixed the mouse pointer constantly jittering slightly when hovering over buttons: while the button hover breathing animation keeps repainting, the app no longer calls SetCursor every frame with the same cursor; it now sets the cursor only when the cursor type actually changes or the pointer re-enters the window
+- The issue was most noticeable with InputTip or other apps that replace the system animated cursors (.ani), because repeatedly setting the same animated cursor interrupts its playback and makes the hand pointer tremble; all custom-drawn windows benefit from the fix
+
 [1.11.7] - 2026-12-30
 - 修复通过软件关闭 InputTip 后鼠标指针仍保持 InputTip 的自定义样式、没有恢复为 Windows 原生样式的问题（管理员模式和普通模式均适用）：InputTip 是 AutoHotkey 托盘程序，只在其托盘菜单“退出”时还原系统光标；软件结束这类程序后会重新载入系统鼠标指针，让光标恢复为系统当前方案
 - 该处理按程序类型通用识别（关闭前存在 AutoHotkey 隐藏主窗口的程序），不针对 InputTip 写死，也不会在程序仍运行时误还原光标

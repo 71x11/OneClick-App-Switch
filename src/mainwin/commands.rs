@@ -193,6 +193,52 @@ pub fn debug_tray_balloon(is_error: bool) -> Result<String, String> {
     .unwrap_or_else(|| Err(t("主窗口尚未准备好").to_string()))
 }
 
+/// 模拟后台定时检查发现新版本：走真实的系统托盘通知与更新窗口点击链路
+pub fn debug_simulate_update_found() -> Result<String, String> {
+    with_state(|st| {
+        let cur = crate::update::current_version().to_string();
+        let mut nums: Vec<u32> = cur.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+        let fake = if nums.len() >= 3 {
+            nums[2] = nums[2].saturating_add(1);
+            format!("{}.{}.{}", nums[0], nums[1], nums[2])
+        } else if nums.len() == 2 {
+            nums[1] = nums[1].saturating_add(1);
+            format!("{}.{}", nums[0], nums[1])
+        } else {
+            "9.99.0".to_string()
+        };
+        let info = crate::update::UpdateInfo {
+            version: fake.clone(),
+            url: crate::update::releases_page().to_string(),
+            download_url: None,
+            asset_name: None,
+            asset_size: None,
+        };
+        let title = t("应用一键开关 - 发现新版本");
+        let msg = tf(
+            "发现新版本 v{0}（当前 v{1}），点击此通知即可打开更新窗口",
+            &[fake.clone(), cur.clone()],
+        );
+        if let Some(tr) = &st.tray {
+            if !tr.added {
+                return Err(t("托盘图标尚未创建，无法显示托盘气泡").to_string());
+            }
+            tr.balloon(&title, &msg, false);
+        } else {
+            return Err(t("托盘图标尚未创建，无法显示托盘气泡").to_string());
+        }
+        st.bg_update_notified_version = Some(fake.clone());
+        st.pending_notify_update = Some(info);
+        diag::log(&format!("[调试] 模拟后台定时检查更新：发现新版本 v{}（当前 v{}）", fake, cur));
+        diag::log(&format!("[调试] 模拟后台定时检查更新：已通过系统通知提醒新版本 v{}", fake));
+        Ok(tf(
+            "已模拟后台发现新版本 v{0}（当前 v{1}），已通过系统通知提醒；点击通知即可打开更新窗口",
+            &[fake, cur],
+        ))
+    })
+    .unwrap_or_else(|| Err(t("主窗口尚未准备好").to_string()))
+}
+
 /// 设置待弹出错误对话框并投递消息，走真实的“启动失败弹窗”链路
 pub fn debug_show_error_dialog() -> Result<String, String> {
     let hwnd = with_state(|st| {
@@ -1320,6 +1366,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     // SIZE_RESTORED：记录最近一次普通状态下的窗口大小
                     st.capture_window_size();
                 }
+                if size_type == 0 || size_type == 1 {
+                    // 最小化/恢复时同步后台状态，按需启动或停止后台 3 小时更新检查
+                    st.update_polling_state();
+                }
                 if st.ui.width > 0.0 {
                     shell::invalidate(st.hwnd);
                 }
@@ -1368,8 +1418,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_MOUSEMOVE => {
             with_state(|st| {
-                shell::mouse_move(hwnd, &mut st.ui, lp);
-                shell::invalidate(hwnd);
+                if shell::mouse_move(hwnd, &mut st.ui, lp) {
+                    shell::invalidate(hwnd);
+                }
             });
             LRESULT(0)
         }
@@ -1436,6 +1487,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 });
             } else if id == TIMER_AUTO {
                 with_state(|st| st.on_task_timer());
+            } else if id == TIMER_BG_UPDATE {
+                with_state(|st| st.trigger_background_update_check());
             } else if id == TIMER_TOAST {
                 with_state(|st| {
                     unsafe {
@@ -1504,6 +1557,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     JOB_GAME_OPEN => st.on_game_open_done(),
                     JOB_DAILY_UPDATE => st.on_daily_update_done(),
                     JOB_TASK_PROCS => st.on_task_scan_done(),
+                    JOB_BG_UPDATE => st.on_bg_update_done(),
                     _ => {}
                 }
                 shell::invalidate(hwnd);
@@ -1555,6 +1609,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         w32::WM_APP_TRAY => {
             let ev = (lp.0 as usize & 0xFFFF) as u32;
+            if ev == w32::NIN_BALLOONUSERCLICK {
+                // 点击“发现新版本”系统通知：打开更新窗口，失败则回退到浏览器发布页
+                let pending = with_state(|st| st.pending_notify_update.take()).flatten();
+                if let Some(info) = pending {
+                    let url = info.url.clone();
+                    if let Err(e) = crate::updatewin::open(hwnd, info) {
+                        crate::diag::log(&format!("点击更新通知后打开更新窗口失败：{}", e));
+                        let _ = crate::diag::open_with_default(&url);
+                    }
+                }
+                return LRESULT(0);
+            }
             if ev == w32::WM_LBUTTONUP || ev == w32::WM_LBUTTONDBLCLK || ev == w32::NIN_SELECT || ev == w32::NIN_KEYSELECT {
                 with_state(|st| st.show_main_window());
             } else if ev == w32::WM_RBUTTONUP || ev == w32::WM_CONTEXTMENU {

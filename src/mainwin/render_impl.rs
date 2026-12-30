@@ -33,7 +33,7 @@ impl MainState {
         shell::draw_glow(&mut self.ui, &theme, 20.0, h, 210.0, theme.glow2);
 
         let reduce = self.ui.reduce_motion;
-        let (es, eo) = ui::entrance_scale_alpha(now, self.t0, reduce, &mut self.ui.animating);
+        let (es, eo) = self.ui.entrance_scale_alpha(now, self.t0, reduce);
         self.ui.gfx.push_entrance(self.entrance_anchor.0, self.entrance_anchor.1, es, eo);
 
         // 标题栏
@@ -403,7 +403,7 @@ impl MainState {
                 self.ui.gfx.draw_text_in(tr, &self.search_query, 12.5, 400, theme::TEXT_PRIMARY, HAlign::Left, VAlign::Center, false, true);
             }
             if focused {
-                self.ui.animating = true;
+                self.ui.request_anim();
                 if (now / 530).is_multiple_of(2) {
                     let idx = ui::edit_caret_index(self.search_edit);
                     let prefix: String = String::from_utf16_lossy(&self.search_query.encode_utf16().take(idx).collect::<Vec<u16>>());
@@ -425,11 +425,12 @@ impl MainState {
                 let clear_r = Rect::new(sbox.right() - 32.0, sbox.cy() - 13.0, 24.0, 26.0);
                 let (ch, clear_clicked, _) = self.ui.hit_press(clear_id, clear_r);
                 let clear_scale = self.ui.press_scale(clear_id, ch, 1.03);
+                let clear_fg = if ch { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY };
                 self.ui.gfx.push_scale_about(clear_r.cx(), clear_r.cy(), clear_scale);
                 if ch {
                     self.ui.gfx.fill_round_rect(clear_r, 8.0, theme::rgb(238, 242, 247));
                 }
-                self.ui.gfx.draw_text_in(clear_r, "×", 15.0, 600, if ch { theme::TEXT_PRIMARY } else { theme::TEXT_TERTIARY }, HAlign::Center, VAlign::Center, false, false);
+                self.ui.gfx.draw_text_in(clear_r, "×", 15.0, 600, clear_fg, HAlign::Center, VAlign::Center, false, false);
                 self.ui.gfx.pop_transform();
                 if clear_clicked {
                     self.search_query.clear();
@@ -927,7 +928,7 @@ impl MainState {
         // 主界面这一帧结束后同步绘制一次心电图层（小图层，开销很小）
         self.ui.gfx.ecg_render(now);
         shell::apply_cursor(&mut self.ui);
-        shell::update_anim_timer(hwnd, animating, &mut self.anim_on);
+        shell::update_anim_timer(hwnd, animating, self.ui.fast_anim_active(), &mut self.anim_on);
         cmds
     }
 
@@ -1056,7 +1057,7 @@ impl MainState {
         let mut y_bottom = h - 22.0;
         let mut close_id: Option<u64> = None;
         // 倒计时进度条需要逐帧重绘
-        self.ui.animating = true;
+        self.ui.request_anim();
         // 最新的在最下方，较早的卡片向上堆叠并略微收窄
         for (rev, t) in items.iter().rev().enumerate() {
             let pad_x = 14.0;
@@ -1082,7 +1083,7 @@ impl MainState {
                 slide_x += 14.0 * (1.0 - out_ease);
             }
             if p_in < 1.0 || (!reduce && remaining < 280) {
-                self.ui.animating = true;
+                self.ui.request_anim();
             }
             if alpha <= 0.01 {
                 continue;
@@ -1119,6 +1120,7 @@ impl MainState {
             self.ui.gfx.draw_text_in(Rect::new(tx, r.y + 8.0, text_w + 2.0, bh - 16.0), &t.text, 12.5, 500, a255(theme::TEXT_PRIMARY), HAlign::Left, VAlign::Center, true, false);
             // 关闭按钮
             let close_r = Rect::new(r.right() - 27.0, r.y + 8.0, 18.0, 18.0);
+            self.ui.mark_hot(close_r);
             let hov_close = self.ui.mouse_inside && close_r.contains(self.ui.mouse.0, self.ui.mouse.1) && !self.dialog_open;
             if hov_close {
                 self.ui.cursor = CursorKind::Hand;
@@ -1143,7 +1145,7 @@ impl MainState {
             self.toasts.retain(|t| t.id != id);
             self.ui.forget_anim(ui::wid(&format!("toast_y_{}", id)));
             self.schedule_toast_timer();
-            self.ui.animating = true;
+            self.ui.request_anim();
             shell::invalidate(self.hwnd);
         }
     }
