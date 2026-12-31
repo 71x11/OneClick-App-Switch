@@ -138,7 +138,14 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn timestamp_compact() -> String {
-    // 仅用于备份文件名，避免引入日期库：用 Unix 秒
-    format!("{}", now_unix_ms() / 1000)
+/// 本地时间，格式 YYYY-MM-DD HH:MM:SS，用于运行日志与诊断信息
+pub fn timestamp_local() -> String {
+    let mut st = crate::w32::SYSTEMTIME::default();
+    unsafe {
+        crate::w32::GetLocalTime(&mut st);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }

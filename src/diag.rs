@@ -74,7 +74,7 @@ pub fn log(msg: &str) {
             let _ = rotate_log_file(&path);
         }
     }
-    let line = format!("[{}] {}\n", util::timestamp_compact(), msg);
+    let line = format!("[{}] {}\n", util::timestamp_local(), msg);
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
@@ -102,7 +102,7 @@ pub fn write_diagnostics(hwnd: windows::Win32::Foundation::HWND, exe_version: &s
     let path = dir.join("diagnostics.txt");
     let mut out = String::new();
     out.push_str(&format!("==== {} ====\n", t("应用一键开关 · 诊断报告")));
-    out.push_str(&format!("{}: {}\n", t("生成时间"), util::timestamp_compact()));
+    out.push_str(&format!("{}: {}\n", t("生成时间"), util::timestamp_local()));
     out.push_str(&format!("{}: {}\n", t("程序版本"), exe_version));
     out.push_str(&format!("{}: {}\n", t("程序路径"), std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()));
     out.push_str(&format!("{}: {}\n", t("配置文件"), config::config_file().to_string_lossy()));

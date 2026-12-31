@@ -1,5 +1,23 @@
 应用一键开关 更新日志
 
+[1.12.7] - 2026-12-31
+- 运行日志的时间戳从 Unix 秒（如 `1798727239`）改为本地日期时间格式（如 `2026-12-31 22:45:12`），更直观易读
+- 诊断报告生成时间、异常日志与启动失败日志同步改用相同的本地日期时间格式
+
+==================== English ====================
+- Changed run log timestamps from Unix seconds (e.g. `1798727239`) to local date-time format (e.g. `2026-12-31 22:45:12`) for readability
+- Updated the diagnostics report generation time, crash log and startup failure log to use the same local date-time format
+
+[1.12.6] - 2026-12-31
+- 修复关闭游戏后软件没有提示、也没有自动重新打开之前被游戏模式关闭的应用的问题：游戏检测之前复用通用进程轨迹，系统 PID 被复用后可能把其他无关的后台进程误认为游戏仍在运行，导致一直不触发“游戏退出”恢复；现在游戏条目只按当前游戏进程（进程名 + 可执行路径）判断，并在启动时清理旧版本可能残留的游戏进程轨迹
+- 进程轨迹记录增加创建时间校验，避免父 PID 被复用时把更早创建的其他进程误当成该应用的子孙进程
+- 补充游戏模式运行日志：检测到游戏启动 / 退出、自动关闭结果与恢复启动结果都会写入运行日志，方便后续排查
+
+==================== English ====================
+- Fixed the issue where closing a game gave no notification and did not reopen the apps that Game Mode had closed: game detection previously reused the general process tracker, so a reused system PID could make unrelated background processes look like the game was still running and block the game-exit restore; game entries now check only the current game process (process name + executable path), and leftover game process tracking from older versions is cleared on startup
+- Added creation-time validation to process tracking so unrelated older processes are not adopted as child processes when a parent PID is reused
+- Added Game Mode logs: game start / exit detection, auto-close results and restore launch results are now written to the run log for easier troubleshooting
+
 [1.12.5] - 2026-12-31
 - 调试模式的“通知与弹窗”卡片新增“模拟后台发现更新”按钮：自动生成一个比当前更高的模拟版本号，按真实后台更新流程发送 Windows 系统通知（标题、正文与正式通知一致）并写入运行日志，无需等到 3 小时定时触发
 - 模拟通知不受“托盘气泡通知”设置开关限制，与正式后台更新提醒保持一致；点击该通知后会走真实的点击处理链路，直接打开更新窗口（模拟版本不提供直接下载的 exe，可点击“打开下载页面”查看发布页）

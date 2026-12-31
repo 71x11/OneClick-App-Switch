@@ -296,6 +296,10 @@ fn local_date_key() -> String {
 impl MainState {
     fn new(hwnd: HWND) -> Result<MainState, String> {
         let mut cfg: AppConfig = config::load_config();
+        for g in &cfg.games {
+            // 游戏改为只按当前进程检测，启动时清掉旧版本可能残留的游戏进程轨迹
+            crate::tracker::clear_key(&crate::tracker::entry_key(g));
+        }
         theme::normalize_settings(&mut cfg.settings);
         crate::l10n::configure(&cfg.settings.language);
         let theme = Theme::from_settings(&cfg.settings);
@@ -641,7 +645,7 @@ impl MainState {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("error.log");
         let who = if ctx_name.trim().is_empty() { "批量启动".to_string() } else { ctx_name.to_string() };
-        let mut line = format!("[{}] 启动失败：{}\n", util::timestamp_compact(), who);
+        let mut line = format!("[{}] 启动失败：{}\n", util::timestamp_local(), who);
         for e in &res.errors {
             line.push_str("  - ");
             line.push_str(e);
@@ -1009,24 +1013,27 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
             self.refresh_pending = true;
             return;
         }
-        let mut query: Vec<AppEntry> = self.items.iter().map(|i| i.entry.clone()).collect();
+        let query: Vec<AppEntry> = self.items.iter().map(|i| i.entry.clone()).collect();
         let n_items = query.len();
-        let mut n_games = 0usize;
+        let mut game_query: Vec<AppEntry> = Vec::new();
         if self.settings.game_mode && !self.games.is_empty() {
-            for g in &self.games {
-                query.push(g.clone());
-            }
-            n_games = self.games.len();
+            game_query = self.games.clone();
         }
-        if query.is_empty() {
+        if query.is_empty() && game_query.is_empty() {
             self.game_any_running = false;
             return;
         }
         self.refresh_items_len = n_items;
         self.refresh_inflight = true;
         let hwnd = self.hwnd;
-        let _ = n_games;
-        shell::spawn_job(hwnd, JOB_REFRESH, move || Box::new(core::entries_running(&query)));
+        shell::spawn_job(hwnd, JOB_REFRESH, move || {
+            let mut flags = core::entries_running(&query);
+            if !game_query.is_empty() {
+                // 游戏检测只看当前游戏进程本身，避免历史轨迹/PID 复用把其他进程误认成游戏仍在运行
+                flags.extend(core::entries_running_direct(&game_query));
+            }
+            Box::new(flags)
+        });
     }
 
     fn on_refresh_done(&mut self) {
@@ -1163,6 +1170,12 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
             let entries: Vec<AppEntry> = self.items.iter().map(|i| i.entry.clone()).collect();
             let running_ids: Vec<String> = self.items.iter().filter(|i| i.is_running).map(|i| i.entry.id.clone()).collect();
             let to_close = core::select_entries_to_close(&entries, &running_ids, &self.games);
+            diag::log(&format!(
+                "游戏模式：检测到游戏已启动，当前正在运行 {} 个应用，需要自动关闭 {} 个：{}",
+                running_ids.len(),
+                to_close.len(),
+                to_close.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join("、")
+            ));
             self.game_closed_ids = to_close.iter().map(|e| e.id.clone()).collect();
             self.game_closed_entries = to_close.clone();
             // 记录为“按游戏模式规则关闭”，避免刷新时被“自动拉起”误判为意外掉线
@@ -1183,10 +1196,12 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
         } else {
             self.game_was_running = false;
             if !self.game_session_active {
+                diag::log("游戏模式：检测到游戏已退出，但当前没有进行中的游戏会话，无需恢复");
                 return;
             }
             let ids = std::mem::take(&mut self.game_closed_ids);
             let entries = std::mem::take(&mut self.game_closed_entries);
+            diag::log(&format!("游戏模式：检测到游戏已退出，准备恢复 {} 个之前关闭的应用", entries.len()));
             self.game_session_active = false;
             self.restore_closed_apps(entries, ids, t("游戏已退出，已自动重新打开 {0} 个之前正在运行的应用。"), None);
         }
@@ -1195,15 +1210,21 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
     fn restore_closed_apps(&mut self, entries: Vec<AppEntry>, ids: Vec<String>, fmt: String, empty_toast: Option<String>) {
         let to_open = core::select_entries_to_reopen(&entries, &ids);
         if to_open.is_empty() {
+            diag::log(&format!("游戏模式：没有可恢复的应用（记录 {} 个，ID {} 个）", entries.len(), ids.len()));
             if let Some(m) = empty_toast {
                 self.show_toast(&m, false);
             }
             return;
         }
         if self.busy {
+            diag::log("游戏模式：当前正忙，已暂存恢复请求，空闲后立即恢复");
             self.pending_game_restore = Some((entries, ids, fmt, empty_toast));
             return;
         }
+        diag::log(&format!(
+            "游戏模式：开始恢复启动：{}",
+            to_open.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join("、")
+        ));
         // 游戏会话已结束：清除这些应用的“手动/游戏关闭”标记，后续恢复正常的掉线自动拉起
         for id in &ids {
             self.manual_closed.retain(|x| x != id);
@@ -1217,6 +1238,10 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
 
     fn on_game_close_done(&mut self) {
         if let Some(res) = shell::take_job::<core::CloseResult>(self.hwnd, JOB_GAME_CLOSE) {
+            diag::log(&format!(
+                "游戏模式：自动关闭应用完成：已关闭 {} 个，失败 {} 个，未运行 {} 个",
+                res.closed, res.failed, res.not_running
+            ));
             if res.failed > 0 {
                 let msg = tf(
                     "检测到游戏已启动，已自动关闭 {0} 个应用，{1} 个关闭失败：{2}",
@@ -1235,6 +1260,10 @@ fn build_start_error_dialog(ctx_name: &str, single: bool, res: &core::LaunchResu
 
     fn on_game_open_done(&mut self) {
         if let Some(res) = shell::take_job::<core::LaunchResult>(self.hwnd, JOB_GAME_OPEN) {
+            diag::log(&format!(
+                "游戏模式：恢复启动完成：成功 {} 个，失败 {} 个，跳过 {} 个",
+                res.started, res.failed, res.skipped
+            ));
             let fmt = self.restore_format.clone();
             let mut msg = tf(&fmt, &[res.started.to_string()]);
             if res.failed > 0 {

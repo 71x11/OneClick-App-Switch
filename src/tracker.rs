@@ -179,8 +179,12 @@ pub fn live_pids_for_key(key: &str) -> Vec<u32> {
 }
 
 /// 批量记录由本软件拉起的进程（若已记录则跳过），一次文件读写完成多个 PID。
-pub fn record_pids(key: &str, pids: &[u32]) {
-    let me = crate::core::self_pid();
+/// 查询进程创建时间（FILETIME 100ns）；无法查询时返回 0。
+pub fn creation_time_of(pid: u32) -> u64 {
+    creation_time(pid).unwrap_or(0)
+}
+
+pub fn record_pids(key: &str, pids: &[u32]) {    let me = crate::core::self_pid();
     let mut candidates = Vec::new();
     for &pid in pids {
         if pid == 0 || pid == me {

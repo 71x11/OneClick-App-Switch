@@ -42,7 +42,7 @@ fn write_error_log(msg: &str) {
     let dir = config::config_directory();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("error.log");
-    let line = format!("[{}] 异常\n{}\n", util::timestamp_compact(), msg);
+    let line = format!("[{}] 异常\n{}\n", util::timestamp_local(), msg);
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());

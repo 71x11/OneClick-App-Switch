@@ -312,6 +312,16 @@ fn family_in_snapshot(snap: &[ProcInfo], roots: &[u32]) -> Vec<u32> {
 
 /// 一次进程快照批量判断每个条目是否正在运行（与 C# GetEntriesRunning 相同的策略）。
 pub fn entries_running(entries: &[AppEntry]) -> Vec<bool> {
+    entries_running_impl(entries, true)
+}
+
+/// 只按进程名和可执行文件路径判断，不参考本软件的进程轨迹。
+/// 用于游戏条目检测：避免历史轨迹或 PID 复用导致的孤儿进程误认成游戏仍在运行。
+pub fn entries_running_direct(entries: &[AppEntry]) -> Vec<bool> {
+    entries_running_impl(entries, false)
+}
+
+fn entries_running_impl(entries: &[AppEntry], use_tracker: bool) -> Vec<bool> {
     let count = entries.len();
     let mut result = vec![false; count];
     if count == 0 {
@@ -332,24 +342,43 @@ pub fn entries_running(entries: &[AppEntry]) -> Vec<bool> {
     }
 
     let snap = process_snapshot();
-    let tracked_map = tracker::load_live_map();
-    // 先根据本软件记录的启动轨迹判断运行状态：即使启动器改名、退出，也能认出它拉起的主程序。
-    for (i, e) in entries.iter().enumerate() {
-        let key = tracker::entry_key(e);
-        let Some(tracked) = tracked_map.get(&key) else { continue };
-        if tracked.is_empty() {
-            continue;
-        }
-        let family: Vec<u32> = family_in_snapshot(&snap, tracked)
-            .into_iter()
-            .filter(|pid| !pid_exited(*pid))
-            .collect();
-        if !family.is_empty() {
-            result[i] = true;
-            // 运行期间持续把新出现的孙进程记入轨迹，防止中间父进程退出后丢失（批量写入，避免反复读盘）
-            let new_pids: Vec<u32> = family.into_iter().filter(|pid| !tracked.contains(pid)).collect();
-            if !new_pids.is_empty() {
-                tracker::record_pids(&key, &new_pids);
+    if use_tracker {
+        let tracked_map = tracker::load_live_map();
+        // 先根据本软件记录的启动轨迹判断运行状态：即使启动器改名、退出，也能认出它拉起的主程序。
+        for (i, e) in entries.iter().enumerate() {
+            let key = tracker::entry_key(e);
+            let Some(tracked) = tracked_map.get(&key) else { continue };
+            if tracked.is_empty() {
+                continue;
+            }
+            // 防 PID 复用：系统里其他孤儿进程的父 PID 可能恰好被当前进程复用，
+            // 它们创建时间早于当前追踪根进程，不能当成该条目的子孙进程。
+            let root_created = tracked
+                .iter()
+                .filter_map(|pid| {
+                    let c = tracker::creation_time_of(*pid);
+                    (c > 0).then_some(c)
+                })
+                .min()
+                .unwrap_or(0);
+            let family: Vec<u32> = family_in_snapshot(&snap, tracked)
+                .into_iter()
+                .filter(|pid| !pid_exited(*pid))
+                .filter(|pid| {
+                    if tracked.contains(pid) || root_created == 0 {
+                        return true;
+                    }
+                    let created = tracker::creation_time_of(*pid);
+                    created == 0 || created.saturating_add(2_000_000) >= root_created
+                })
+                .collect();
+            if !family.is_empty() {
+                result[i] = true;
+                // 运行期间持续把新出现的孙进程记入轨迹，防止中间父进程退出后丢失（批量写入，避免反复读盘）
+                let new_pids: Vec<u32> = family.into_iter().filter(|pid| !tracked.contains(pid)).collect();
+                if !new_pids.is_empty() {
+                    tracker::record_pids(&key, &new_pids);
+                }
             }
         }
     }
