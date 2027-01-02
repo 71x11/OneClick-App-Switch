@@ -117,7 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Check
 ### 项目结构
 
 ```text
-OneClick App Switch/
+应用一键开关/
 ├─ src/                    # Rust 源码
 ├─ assets/
 │  ├─ app.ico              # 应用图标（天蓝色多尺寸图标）
@@ -261,7 +261,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Check
 ### Project Structure
 
 ```text
-OneClick App Switch/
+应用一键开关/
 ├─ src/                    # Rust source code
 ├─ assets/
 │  ├─ app.ico              # App icon (sky-blue multi-size icon)
